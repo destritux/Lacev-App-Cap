@@ -4,17 +4,39 @@ Aplicativo de aquisicao bioeletrica em tempo real desenvolvido no Laboratorio de
 
 ---
 
-## Instalacao Rapida no Windows (Instalador Unico com Drivers do ESP32)
+## Como Instalar no Windows (Passo a Passo - Sem Precisar de Python)
 
-Nao e necessario instalar Python, Git ou buscar drivers manualmente:
+Este guia foi feito para qualquer usuario instalar o programa e os drivers do ESP32 no Windows 10 ou Windows 11 em poucos minutos, sem usar terminal nem instalar Python:
 
-1. Acesse **[Releases](https://github.com/destritux/Lacev-App-Cap/releases/latest)**.
-2. Baixe **`LacevAppCap-Setup-x64.exe`**.
-3. Execute o instalador (clique em **Mais informacoes** -> **Executar assim mesmo** caso o Windows SmartScreen exiba alerta).
-4. Mantenha marcadas as opcoes de instalacao dos drivers USB-Serial do ESP32 (**Silicon Labs CP210x** e **WCH CH340/CH341**) e conclua.
-5. Conecte o ESP32 na porta USB e abra o **Lacev-App-Cap** pelo atalho na Area de Trabalho ou Menu Iniciar.
+### Passo 1: Baixar o instalador
+1. Acesse a pagina da versao mais recente: **[Releases do Lacev-App-Cap](https://github.com/destritux/Lacev-App-Cap/releases/latest)**.
+2. Na secao **Assets** (no final da pagina), clique em **`LacevAppCap-Setup-x64.exe`** para baixar o instalador unico.
 
-> **Versao portatil (sem instalador):** Tambem e possivel baixar **`LacevAppCap-Windows-x64.zip`**, extrair e usar o botao **`Driver ESP32`** na interface (ou executar `drivers\install_drivers_windows.bat` como Administrador).
+### Passo 2: Executar o instalador
+1. Abra a pasta **Downloads** e de duplo clique em **`LacevAppCap-Setup-x64.exe`**.
+2. Se aparecer a tela azul do **Windows SmartScreen** (*"O Windows protegeu o computador"* — comportamento normal em softwares academicos sem certificado comercial):
+   - Clique em **Mais informacoes**.
+   - Clique em **Executar assim mesmo**.
+3. Quando o Windows pedir permissao de Administrador (**Controle de Conta de Usuario / UAC**), clique em **Sim** (necessario para instalar os drivers USB do ESP32).
+
+### Passo 3: Instalar o programa e os drivers do ESP32
+1. Selecione o idioma **Portugues (Brasil)** e clique em **Avancar**.
+2. Na tela de tarefas adicionais, **mantenha marcadas** as duas opcoes de driver USB-Serial do ESP32:
+   - `[x] Instalar driver USB ESP32 - Silicon Labs CP210x (CP2102 / CP2104)`
+   - `[x] Instalar driver USB ESP32 - WCH CH340 / CH341`
+3. Clique em **Instalar** e aguarde a instalacao automatica do programa e dos drivers.
+4. Ao final, clique em **Concluir**. O atalho **Lacev-App-Cap** estara disponivel na **Area de Trabalho** e no **Menu Iniciar**.
+
+### Passo 4: Conectar o ESP32 e iniciar a captura
+1. Conecte o cabo USB do ESP32 ao computador (use um cabo USB de dados, nao apenas de carregamento).
+2. Abra o **Lacev-App-Cap** e clique em **Refresh** ao lado de **Port**.
+3. Selecione a porta **`COMx`** detectada (ex.: `COM3`, `COM4`), escolha a pasta em **Save to...** e clique em **Start Capture**.
+4. A taxa de amostragem (`Sensor Hz`) sera detectada automaticamente assim que os dados chegarem.
+
+### Solucao de problemas no Windows
+* **A porta `COM` nao apareceu:** desconecte e reconecte o cabo USB apos a instalacao, ou clique no botao **`Driver ESP32`** dentro do aplicativo (ou em **Menu Iniciar -> Lacev-App-Cap - Reinstalar Drivers ESP32**).
+* **Testar sem o ESP32 conectado:** selecione a porta **`SIMULATE`** para testar toda a interface e gravacao de arquivos CSV.
+* **Versao portatil (sem instalador):** caso prefira nao instalar no sistema, baixe **`LacevAppCap-Windows-x64.zip`** em Releases, clique com o botao direito -> **Extrair Tudo...**, execute **`drivers\install_drivers_windows.bat`** como Administrador e abra **`LacevAppCap.exe`**.
 
 ---
 
