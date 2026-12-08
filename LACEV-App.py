@@ -902,7 +902,9 @@ class LACEVAppCapUI:
         self.port_cb = ttk.Combobox(port_box, textvariable=self.port_var, width=14, style="Modern.TCombobox")
         self.port_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.btn_refresh = ttk.Button(port_box, text="Refresh", command=self._refresh_ports_once, style="Neutral.TButton")
-        self.btn_refresh.grid(row=0, column=1)
+        self.btn_refresh.grid(row=0, column=1, padx=(0, 4))
+        self.btn_drivers = ttk.Button(port_box, text="Driver ESP32", command=self._install_esp32_drivers, style="Neutral.TButton")
+        self.btn_drivers.grid(row=0, column=2)
 
         ttk.Label(cfg, text="Baudrate:", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4), pady=3)
         self.baud_cb = ttk.Combobox(
@@ -1397,6 +1399,42 @@ class LACEVAppCapUI:
         d = filedialog.askdirectory(initialdir=self.dir_var.get())
         if d:
             self.dir_var.set(d)
+
+    def _install_esp32_drivers(self) -> None:
+        """Instala drivers USB-Serial do ESP32 (CP210x + CH340/CH341) no Windows ou orienta no Linux."""
+        if platform.system() != "Windows":
+            messagebox.showinfo(
+                "Drivers ESP32 (Linux)",
+                "No Linux, os drivers USB-Serial (CP210x e CH340/CH341) ja vem integrados ao kernel.\n\n"
+                "Se a porta /dev/ttyUSB0 ou /dev/ttyACM0 nao aparecer ou der erro de permissao, execute no terminal:\n"
+                "  sudo usermod -aG dialout $USER\n"
+                "e faca logout/login novamente."
+            )
+            return
+
+        # Procura o script de instalacao de drivers ao lado do executavel ou na pasta do projeto
+        app_root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+        candidates = [
+            app_root / "drivers" / "install_drivers_windows.bat",
+            app_root / "installer" / "install_drivers_windows.bat",
+        ]
+        bat_path = next((p for p in candidates if p.is_file()), None)
+        if bat_path is not None:
+            try:
+                import ctypes
+                ctypes.windll.shell32.ShellExecuteW(None, "runas", str(bat_path), None, str(bat_path.parent), 1)
+                self._log(f"Instalador de drivers ESP32 iniciado: {bat_path.name}")
+                return
+            except Exception as e:
+                messagebox.showerror("Erro", f"Nao foi possivel iniciar o instalador de drivers: {e}")
+                return
+
+        messagebox.showinfo(
+            "Drivers ESP32 (Windows)",
+            "Pasta 'drivers' nao encontrada junto ao executavel.\n\n"
+            "Para instalar automaticamente os drivers Silicon Labs CP210x e WCH CH340/CH341, "
+            "utilize o instalador LacevAppCap-Setup-x64.exe disponivel na pagina de Releases do GitHub."
+        )
 
     # ----------------------------- EVENT MARKERS -----------------------------
 

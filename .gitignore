@@ -18,6 +18,7 @@ dist/
 measurement*/
 raw/
 metadata/
+drivers/
 .idea/
 .vscode/
 .DS_Store

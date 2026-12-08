@@ -4,13 +4,33 @@ Aplicativo de aquisicao bioeletrica em tempo real desenvolvido no Laboratorio de
 
 ---
 
-## Instalacao Rapida no Windows (Sem Python)
+## Instalacao Rapida no Windows (Instalador Unico com Drivers do ESP32)
+
+Nao e necessario instalar Python, Git ou buscar drivers manualmente:
 
 1. Acesse **[Releases](https://github.com/destritux/Lacev-App-Cap/releases/latest)**.
-2. Baixe **`LacevAppCap-Windows-x64.zip`**.
-3. Clique com o botao direito -> **Extrair Tudo...**.
-4. Abra a pasta extraida e execute **`LacevAppCap.exe`**.
-5. Caso o Windows SmartScreen exiba aviso de aplicativo desconhecido, clique em **Mais informacoes** -> **Executar assim mesmo**.
+2. Baixe **`LacevAppCap-Setup-x64.exe`**.
+3. Execute o instalador (clique em **Mais informacoes** -> **Executar assim mesmo** caso o Windows SmartScreen exiba alerta).
+4. Mantenha marcadas as opcoes de instalacao dos drivers USB-Serial do ESP32 (**Silicon Labs CP210x** e **WCH CH340/CH341**) e conclua.
+5. Conecte o ESP32 na porta USB e abra o **Lacev-App-Cap** pelo atalho na Area de Trabalho ou Menu Iniciar.
+
+> **Versao portatil (sem instalador):** Tambem e possivel baixar **`LacevAppCap-Windows-x64.zip`**, extrair e usar o botao **`Driver ESP32`** na interface (ou executar `drivers\install_drivers_windows.bat` como Administrador).
+
+---
+
+## Instalacao no Linux
+
+1. Baixe **`LacevAppCap-Linux-x64.tar.gz`** em **[Releases](https://github.com/destritux/Lacev-App-Cap/releases/latest)**.
+2. Os drivers `cp210x` e `ch341` ja vem integrados ao kernel Linux. Para liberar permissao de leitura na porta USB serial (uma unica vez), execute:
+   ```bash
+   sudo usermod -aG dialout $USER
+   ```
+   *(faca logout e login apos o comando)*.
+3. Extraia e execute:
+   ```bash
+   tar -xzf LacevAppCap-Linux-x64.tar.gz
+   ./LacevAppCap/LacevAppCap
+   ```
 
 ---
 

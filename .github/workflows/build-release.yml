@@ -14,22 +14,67 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+
+      - name: Download official ESP32 USB-Serial drivers (CP210x + CH340/CH341)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path drivers\cp210x, drivers\ch341 | Out-Null
+          Invoke-WebRequest -Uri "https://dl.espressif.com/dl/idf-installer/CP210x_Universal_Windows_Driver.zip" -OutFile drivers\cp210x.zip
+          Expand-Archive -Path drivers\cp210x.zip -DestinationPath drivers\cp210x -Force
+          Remove-Item drivers\cp210x.zip
+
+          Invoke-WebRequest -Uri "https://dl.espressif.com/dl/idf-installer/CH341SER.ZIP" -OutFile drivers\ch341.zip
+          Expand-Archive -Path drivers\ch341.zip -DestinationPath drivers\ch341 -Force
+          Remove-Item drivers\ch341.zip
+
+          if (-not (Test-Path "drivers\cp210x\silabser.inf")) { throw "Missing CP210x silabser.inf" }
+          if (-not (Test-Path "drivers\ch341\CH341SER\CH341SER.INF")) { throw "Missing CH341SER.INF" }
+
       - name: Build Windows executable
         run: python build_exe.py
-      - name: Package Windows build
+
+      - name: Bundle drivers into portable package and build Windows Setup installer
         shell: pwsh
-        run: Compress-Archive -Path dist\LacevAppCap\* -DestinationPath LacevAppCap-Windows-x64.zip -Force
+        run: |
+          # Build portable ZIP (includes drivers/ folder + install script)
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item -Path dist\LacevAppCap\* -Destination dist\portable -Recurse -Force
+          Copy-Item -Path drivers -Destination dist\portable\drivers -Recurse -Force
+          Copy-Item -Path installer\install_drivers_windows.bat -Destination dist\portable\drivers\ -Force
+          Compress-Archive -Path dist\portable\* -DestinationPath LacevAppCap-Windows-x64.zip -Force
+
+          # Build single-file Windows Installer (.exe) via Inno Setup
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          if (-not (Test-Path $isccPath)) {
+            choco install innosetup -y
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $isccPath "installer\LacevAppCap.iss"
+          if (-not (Test-Path "dist\installer\LacevAppCap-Setup-x64.exe")) {
+            throw "Inno Setup failed to produce LacevAppCap-Setup-x64.exe"
+          }
+          Copy-Item "dist\installer\LacevAppCap-Setup-x64.exe" -Destination "LacevAppCap-Setup-x64.exe"
+
       - uses: actions/upload-artifact@v4
         with:
           name: LacevAppCap-Windows-x64
-          path: LacevAppCap-Windows-x64.zip
+          path: |
+            LacevAppCap-Setup-x64.exe
+            LacevAppCap-Windows-x64.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -68,5 +113,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            release-assets/LacevAppCap-Setup-x64.exe
             release-assets/LacevAppCap-Windows-x64.zip
             release-assets/LacevAppCap-Linux-x64.tar.gz
