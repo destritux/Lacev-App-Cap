@@ -56,18 +56,20 @@ Este guia foi feito para qualquer usuario instalar o programa e os drivers do ES
 
 ---
 
-## Principais Recursos
+## Principais Recursos (v2.2)
 
-* **Deteccao Automatica de Taxa de Amostragem (`Hz`)**: mede continuamente a frequencia real de chegada dos pacotes do sensor usando relogio monotonico, calcula jitter temporal (`ms`) e ajusta dinamicamente os buffers de visualizacao e gravacao em disco.
-* **Auditoria de Aliasing de Rede (50/60 Hz) - Protocolo LACEV v1.0**: calcula em tempo real a frequencia de rebatimento (`f_alias`) da rede eletrica para o `fs` detectado e alerta caso o aliasing invada a faixa biologica vegetal **P1-P5 (<= 3,5 Hz)** ou caso `fs < 10 Hz`.
-* **Monitoramento de Qualidade por Canal**: identifica automaticamente eletrodo aberto/plano (`FLATLINE`), excesso de picos espurios (`SPIKES`), pacotes invalidos/NaN e exibe desvio-padrao ao vivo por canal.
-* **Visualizacao Dual em Tempo Real**:
-  * **Waveform**: series temporais em segundos relativos com ativacao/ocultacao individual de canais e marcadores verticais de eventos.
-  * **Live PSD (P2-P5)**: espectro de potencia ao vivo com sobreposicao das bandas canonicas **P2** (`0.008-0.040 Hz`), **P3** (`0.040-0.150 Hz`), **P4** (`0.150-0.800 Hz`) e **P5** (`0.800-3.500 Hz`).
-* **Marcador de Eventos Experimentais**: registra estimulos (`Baseline_Start`, `Stimulus_On`, `Watering`, `Light_Off`, ou rotulos customizados) com timestamp Unix epoch e ISO UTC em `<run>_events.csv`.
-* **Metadados Automaticos da Sessao**: gera `<run>_metadata.json` contendo `detected_fs_hz`, `jitter_ms`, `computed_mains_alias_hz`, contagem de pacotes, erros e configuracao de canais.
-* **Integracao Direta com o LacevApp v4**: permite gravar no formato padrao por canal (`<nome>_r<N>/<canal>/`) ou diretamente no formato `raw/<Analysis Name>/` pronto para analise no [LacevApp](https://github.com/destritux/LacevApp) (salvando metadados e eventos separadamente em `metadata/`).
-* **Gravacao Segura em Chunks**: flush periodico em CSV (`timestamp,value`) com `fsync` e reconexao serial automatica.
+* **Pre-Flight Check (Diagnostico Pre-Captura de 5 s)**: testa contato de eletrodos antes de gravar, detectando canal plano/desconectado (`FLATLINE`), excesso de picos espurios (`SPIKES`), dominancia de ruido de rede 50/60 Hz (%) e risco de aliasing.
+* **Deteccao Automatica de Taxa de Amostragem (`Hz`) e Numero de Canais (`Auto` / 1-8)**: mede continuamente a frequencia real e o jitter temporal (`ms`) do sensor, detecta automaticamente o numero de canais enviados pelo firmware e ajusta os buffers dinamicamente.
+* **Entrada Serial USB e Telemetria Wi-Fi UDP (ESP32 sem fio)**: captura via porta serial (`pyserial`) ou via socket UDP (aceitando pacotes CSV ou JSON de placas ESP32 sem fio).
+* **Auditoria de Aliasing de Rede (50/60 Hz) - Protocolo LACEV v1.0**: calcula `f_alias` em tempo real e alerta caso o aliasing invada a faixa biologica vegetal **P1-P5 (<= 3,5 Hz)** ou caso `fs < 10 Hz`.
+* **Visualizacao Tripla em Tempo Real**:
+  * **Waveform**: series temporais em segundos relativos com toggle individual de canais e marcadores de eventos.
+  * **Live PSD (P2-P5)**: espectro de potencia ao vivo com sobreposicao das bandas **P2** (`0.008-0.040 Hz`), **P3** (`0.040-0.150 Hz`), **P4** (`0.150-0.800 Hz`) e **P5** (`0.800-3.500 Hz`).
+  * **Live Synchrony (C1 vs Ch)**: correlacao de Pearson movel e coerencia espectral na faixa biologica (`0.008-3.5 Hz`) entre o canal de referencia (`C1`, ex.: caule) e os demais canais (`C2..Cn`, ex.: folhas).
+* **Resiliencia Multi-Dia (Rotacao de Blocos + Gap Log)**: rotacao automatica de CSVs a cada `60`, `360` ou `1440` min e registro de lacunas/reconexoes em `<run>_gaps.csv`.
+* **Telemetria Ambiental, Fotoperiodo e Marcadores de Eventos**: extrai campos ambientais (`T`, `RH`, `Light`, `PAR`) para `<run>_env.csv`, oferece botao rapido `Light: ON/OFF` e marcacao de eventos (`<run>_events.csv`).
+* **Perfis Salvos (Presets JSON)**: presets prontos por especie/protocolo (`Soja Faraday`, `Campo ESP32 UDP`, `OpenBCI`, `Cana/Arroz`) com suporte a salvar/excluir perfis personalizados.
+* **Metadados e Integracao Direta com o LacevApp v4**: gera `<run>_metadata.json` completo e suporta gravacao direta em `raw/<Analysis Name>/` (mantendo metadados, eventos, gaps e ambiente em `metadata/`).
 
 ---
 

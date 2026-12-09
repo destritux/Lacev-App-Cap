@@ -2,7 +2,7 @@
 ; Bundles LacevAppCap.exe + official WHQL ESP32 USB-Serial drivers (CP210x & CH340/CH341)
 
 #define MyAppName "Lacev-App-Cap"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "LACEV / PPGFV / UFPel"
 #define MyAppURL "https://github.com/destritux/Lacev-App-Cap"
 #define MyAppExeName "LacevAppCap.exe"

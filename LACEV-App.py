@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LACEV-App-Cap - Bioelectrical Signal Capture for Plant Electrophysiology.
+LACEV-App-Cap v2.2 - Plant Electrome Capture Interface.
 
-Features:
-  - Automatic real-time sampling rate (Hz) detection & jitter telemetry
-  - Mains aliasing audit (50/60 Hz vs detected fs) aligned with LACEV Spectral Protocol v1.0 (P0-P5)
-  - Per-channel live signal health monitoring (flatline, saturation/glitch, NaN/corrupted packets)
-  - Configurable serial port, baudrate, channel count (1-8), plot window, and channel visibility
-  - Live Waveform & Live Power Spectrum (P2-P5) view with non-blocking batch queue draining
-  - Experimental event markers logged to <run>_events.csv + session metadata JSON
-  - Dual output structure: standard per-channel folders or direct LacevApp v4 'raw/<Class>/' layout
-  - Thread-safe, modern responsive dark-slate UI compatible with Linux and Windows
+Integrates:
+  - Serial USB & Wi-Fi UDP telemetry input (ESP32 / Arduino / OpenBCI)
+  - Automatic sampling rate (Hz), jitter, and channel count (Auto / 1-8) detection
+  - Pre-Flight electrode & noise diagnostic (open electrode, flatline, spikes, 50/60 Hz dominance)
+  - Saved experiment presets (JSON)
+  - Multi-day CSV block rotation, gap/dropout log (<run>_gaps.csv), and environmental log (<run>_env.csv)
+  - Live Waveform, Live PSD (LACEV v1.0 P2-P5), and Live Synchrony (C1 vs Ck) monitor
+  - Experimental event markers & photoperiod state logging + direct LacevApp v4 output layout
 """
 
 from __future__ import annotations
@@ -23,8 +22,6 @@ import math
 import os
 import platform
 import queue
-import random
-import re
 import sys
 import threading
 import time
@@ -34,13 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-
-try:
-    import serial
-    from serial.tools import list_ports
-except Exception:
-    serial = None
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import matplotlib
 matplotlib.use("TkAgg")
@@ -48,24 +39,29 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image, ImageTk
 
+import capture_engine as ce
 
-# ----------------------------- CONSTANTS & CONFIG -----------------------------
+# Backwards-compatible re-exports for any external script/tests importing from LACEV-App
+SamplingRateEstimator = ce.SamplingRateEstimator
+StreamReader = ce.StreamReader
+SerialReader = ce.StreamReader
+ChunkWriter = ce.ChunkWriter
+compute_mains_alias_hz = ce.compute_mains_alias_hz
+list_serial_ports = ce.list_serial_ports
+sanitize_filename = ce.sanitize_filename
+ensure_dir = ce.ensure_dir
 
-DEFAULT_BAUDRATE = 115200
 BAUDRATE_OPTIONS = ("9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600")
-DEFAULT_SIM_HZ = 62.5  # Matches LACEV Biopac MP36 reference sampling rate
-DEFAULT_CHANNELS = 4
-MAX_CHANNELS = 8
-FLUSH_INTERVAL_SECONDS = 4.0
+ROTATE_OPTIONS = ("Off", "60", "360", "1440")
+SOURCE_OPTIONS = ("Serial (USB)", "UDP Stream (Wi-Fi)")
+VIEW_OPTIONS = ("Waveform", "Live PSD (P2-P5)", "Live Synchrony (C1 vs Ch)")
+
 READ_QUEUE_MAXSIZE = 40000
-GRAPH_UPDATE_MS = 120          # ~8 FPS smooth real-time display
-METRICS_UPDATE_MS = 400        # Live Hz / signal QA refresh rate
+GRAPH_UPDATE_MS = 140
+METRICS_UPDATE_MS = 450
 PORT_REFRESH_MS = 3000
 MAX_LOG_LINES = 1500
-SPIKE_ABS_V_THRESH = 5000.0    # Generic high-amplitude glitch threshold (uV/mV adaptive via MAD too)
-SPIKE_MAD_MULT = 15.0
 
-# Canonical LACEV v1.0 plant electrome frequency bands (Hz) for live PSD overlays
 PLANT_BANDS_LIVE = (
     ("P2", 0.008, 0.040, "#38bdf8"),
     ("P3", 0.040, 0.150, "#10b981"),
@@ -107,468 +103,95 @@ PALETTE = {
     "log_fg": "#e2e8f0",
 }
 
-LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
-logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("LACEV_CAP")
 
 
-# ----------------------------- UTILITIES -----------------------------
-
 def resource_path(relative_path: str) -> str:
-    """Resolve resource path compatibly with PyInstaller bundles and source runs."""
     base = getattr(sys, "_MEIPASS", None)
     if base:
         return os.path.join(base, relative_path)
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
 
 
-def ensure_dir(path: str) -> None:
-    os.makedirs(path, exist_ok=True)
+class PreFlightReportDialog(tk.Toplevel):
+    """Displays per-channel electrode contact, noise, and aliasing pre-flight results."""
 
+    def __init__(self, parent: tk.Tk, report: dict):
+        super().__init__(parent)
+        self.transient(parent)
+        self.title("Pre-Flight Check - Diagnostico de Eletrodos e Ruido")
+        self.geometry("680x380")
+        self.configure(bg=PALETTE["bg"])
 
-def list_serial_ports() -> list[str]:
-    ports: list[str] = []
-    if serial is not None:
-        try:
-            ports = [p.device for p in list_ports.comports()]
-        except Exception:
-            ports = []
-    if "SIMULATE" not in ports:
-        ports.insert(0, "SIMULATE")
-    return ports
+        outer = ttk.Frame(self, padding="14", style="App.TFrame")
+        outer.pack(fill=tk.BOTH, expand=True)
 
+        overall = report["overall"]
+        badge_bg = PALETTE["ok_bg"] if overall == "OK" else (PALETTE["warn_bg"] if overall == "ALERTA" else PALETTE["err_bg"])
+        badge_fg = PALETTE["ok_fg"] if overall == "OK" else (PALETTE["warn_fg"] if overall == "ALERTA" else PALETTE["err_fg"])
 
-def compute_mains_alias_hz(fs_hz: float, mains_hz: float) -> float:
-    """
-    Computes the folded (aliased) frequency of powerline mains noise (50/60 Hz)
-    at a given sampling frequency fs_hz: f_alias = |f_mains - round(f_mains / fs) * fs|.
-    """
-    if fs_hz <= 0.0 or not math.isfinite(fs_hz):
-        return float("nan")
-    nyq = 0.5 * fs_hz
-    if mains_hz <= nyq:
-        return mains_hz
-    folded = abs(mains_hz - round(mains_hz / fs_hz) * fs_hz)
-    return min(folded, nyq)
+        hdr = ttk.Frame(outer, style="App.TFrame")
+        hdr.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            hdr, text=f"STATUS GERAL: {overall}", font=("DejaVu Sans", 10, "bold"),
+            bg=badge_bg, fg=badge_fg, padx=10, pady=4,
+        ).pack(side=tk.LEFT)
 
+        alias_txt = f"{report['alias_hz']:.2f} Hz" if report["alias_hz"] is not None else "--"
+        ttk.Label(
+            hdr,
+            text=f"  fs detectado: {report['detected_hz']:.2f} Hz  |  Rede: {int(report['mains_hz'])} Hz  |  Alias: {alias_txt}",
+            style="AppMuted.TLabel",
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
-def sanitize_filename(name: str, fallback: str = "measurement") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", (name or "").strip()).strip("_")
-    return cleaned if cleaned else fallback
+        cols = ("channel", "status", "std", "ptp", "mains", "spikes", "reason")
+        tree = ttk.Treeview(outer, columns=cols, show="headings", height=min(9, max(4, len(report["channels"]) + 1)))
+        headers = [
+            ("channel", "Canal", 95),
+            ("status", "Status", 70),
+            ("std", "Std", 75),
+            ("ptp", "Pico-Pico", 80),
+            ("mains", "Rede (%)", 75),
+            ("spikes", "Spikes", 60),
+            ("reason", "Diagnostico", 185),
+        ]
+        for cid, label, width in headers:
+            tree.heading(cid, text=label)
+            tree.column(cid, width=width, anchor="center" if cid != "reason" else "w")
 
+        for row in report["channels"]:
+            tree.insert("", tk.END, values=(
+                row["channel"], row["status"], f"{row['std']:.3f}",
+                f"{row['ptp']:.3f}", f"{row['mains_pct']:.1f}%",
+                row["spikes"], row["reason"],
+            ))
+        tree.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
 
-# ----------------------------- AUTOMATIC HZ TRACKER -----------------------------
+        ttk.Button(outer, text="Fechar", command=self.destroy, style="Primary.TButton").pack(side=tk.RIGHT)
+        self.grab_set()
 
-class SamplingRateEstimator:
-    """
-    Estimates actual sensor sampling rate (Hz), inter-sample jitter (ms),
-    and packet integrity from live monotonic arrival timestamps.
-    """
-
-    def __init__(self, window_size: int = 256):
-        self._lock = threading.Lock()
-        self._mono_ts: deque[float] = deque(maxlen=window_size)
-        self._dt_samples: deque[float] = deque(maxlen=window_size)
-        self._all_hz_readings: list[float] = []
-        self._total_packets = 0
-        self._bad_packets = 0
-        self._detected_channels = 0
-        self._last_hz_snapshot_time = 0.0
-
-    def reset(self) -> None:
-        with self._lock:
-            self._mono_ts.clear()
-            self._dt_samples.clear()
-            self._all_hz_readings.clear()
-            self._total_packets = 0
-            self._bad_packets = 0
-            self._detected_channels = 0
-            self._last_hz_snapshot_time = 0.0
-
-    def record_packet(self, mono_t: float, n_values: int, has_nan: bool) -> None:
-        with self._lock:
-            if self._mono_ts:
-                dt = mono_t - self._mono_ts[-1]
-                if dt > 1e-6:
-                    self._dt_samples.append(dt)
-            self._mono_ts.append(mono_t)
-            self._total_packets += 1
-            if has_nan:
-                self._bad_packets += 1
-            if n_values > 0:
-                self._detected_channels = n_values
-
-            # Periodic snapshot for session-wide median Hz summary
-            if (mono_t - self._last_hz_snapshot_time) >= 2.0 and len(self._mono_ts) >= 5:
-                span = self._mono_ts[-1] - self._mono_ts[0]
-                if span > 0.0:
-                    self._all_hz_readings.append((len(self._mono_ts) - 1) / span)
-                self._last_hz_snapshot_time = mono_t
-
-    def get_stats(self) -> dict:
-        with self._lock:
-            n_ts = len(self._mono_ts)
-            if n_ts < 2:
-                return {
-                    "hz": 0.0,
-                    "hz_median_session": 0.0,
-                    "jitter_ms": 0.0,
-                    "total_packets": self._total_packets,
-                    "bad_packets": self._bad_packets,
-                    "detected_channels": self._detected_channels,
-                }
-            span = self._mono_ts[-1] - self._mono_ts[0]
-            hz = ((n_ts - 1) / span) if span > 0.0 else 0.0
-
-            if len(self._dt_samples) >= 3:
-                dt_arr = np.fromiter(self._dt_samples, dtype=np.float64)
-                jitter_ms = float(np.std(dt_arr) * 1000.0)
-            else:
-                jitter_ms = 0.0
-
-            hz_med = float(np.median(self._all_hz_readings)) if self._all_hz_readings else hz
-            return {
-                "hz": float(hz),
-                "hz_median_session": hz_med,
-                "jitter_ms": jitter_ms,
-                "total_packets": self._total_packets,
-                "bad_packets": self._bad_packets,
-                "detected_channels": self._detected_channels,
-            }
-
-
-# ----------------------------- THREAD: SERIAL READER -----------------------------
-
-class SerialReader(threading.Thread):
-    """
-    Reads lines from a serial port (or built-in simulator), auto-tracks the true
-    arrival Hz via SamplingRateEstimator, and fans out (ts_epoch, mono_t, vals)
-    to downstream queues.
-    """
-
-    FLOAT_RE = re.compile(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
-
-    def __init__(
-        self,
-        port: str,
-        baudrate: int,
-        num_channels: int,
-        out_queues,
-        stop_event: threading.Event,
-        rate_estimator: SamplingRateEstimator,
-        status_cb=None,
-        sim_hz: float = DEFAULT_SIM_HZ,
-    ):
-        super().__init__(daemon=True)
-        self.port = port
-        self.baudrate = int(baudrate)
-        self.num_channels = max(1, min(int(num_channels), MAX_CHANNELS))
-        self.out_queues = list(out_queues) if isinstance(out_queues, (list, tuple)) else [out_queues]
-        self.stop_event = stop_event
-        self.rate_estimator = rate_estimator
-        self.status_cb = status_cb
-        self.sim_hz = max(1.0, float(sim_hz))
-        self._ser = None
-        self._simulate = False
-
-    def _set_status(self, msg: str) -> None:
-        if self.status_cb:
-            try:
-                self.status_cb(msg)
-            except Exception:
-                pass
-
-    def _put_item_to_queues(self, item) -> None:
-        for q in self.out_queues:
-            try:
-                q.put_nowait(item)
-            except queue.Full:
-                try:
-                    _ = q.get_nowait()
-                    q.put_nowait(item)
-                except Exception:
-                    pass
-
-    def connect(self) -> bool:
-        if str(self.port).upper() in ("SIM", "SIMULATE"):
-            self._simulate = True
-            self._set_status(f"Modo simulado ativo ({self.sim_hz:.1f} Hz alvo)")
-            return True
-        if serial is None:
-            self._set_status("Erro: pyserial nao instalado")
-            return False
-        try:
-            self._ser = serial.Serial(self.port, self.baudrate, timeout=1.0)
-            try:
-                self._ser.reset_input_buffer()
-            except Exception:
-                pass
-            logger.info("Connected to serial port %s @ %d baud", self.port, self.baudrate)
-            self._set_status(f"Conectado: {self.port} ({self.baudrate} baud)")
-            return True
-        except Exception as e:
-            logger.warning("Serial connection failure: %s", e)
-            self._set_status(f"Erro de conexao: {e}")
-            return False
-
-    def close(self) -> None:
-        try:
-            if self._ser and getattr(self._ser, "is_open", False):
-                self._ser.close()
-        except Exception:
-            pass
-
-    def _parse_line_to_values(self, text: str) -> tuple[list[float], int]:
-        nums = self.FLOAT_RE.findall(text)
-        n_detected = len(nums)
-        vals: list[float] = []
-        if nums:
-            for i in range(self.num_channels):
-                if i < n_detected:
-                    try:
-                        vals.append(float(nums[i]))
-                    except Exception:
-                        vals.append(float("nan"))
-                else:
-                    vals.append(float("nan"))
-            return vals, n_detected
-
-        parts = [p for p in re.split(r"[,\t; ]+", text.strip()) if p]
-        n_detected = len(parts)
-        for i in range(self.num_channels):
-            try:
-                vals.append(float(parts[i]))
-            except Exception:
-                vals.append(float("nan"))
-        return vals, n_detected
-
-    def run(self) -> None:
-        recon_delay = 1.5
-        ok = self.connect()
-        while not ok and not self.stop_event.is_set():
-            if self.stop_event.wait(recon_delay):
-                return
-            ok = self.connect()
-        if not ok:
-            self._set_status("Nao foi possivel abrir a porta serial")
-            return
-
-        if self._simulate:
-            self._set_status("Simulacao iniciada")
-            period = 1.0 / self.sim_hz
-            t0_mono = time.perf_counter()
-            sample_idx = 0
-            while not self.stop_event.is_set():
-                target = t0_mono + sample_idx * period
-                now_m = time.perf_counter()
-                sleep_s = target - now_m
-                if sleep_s > 0.001:
-                    time.sleep(sleep_s)
-                mono_t = time.perf_counter()
-                ts = time.time()
-                elapsed = mono_t - t0_mono
-                vals = []
-                for i in range(self.num_channels):
-                    # Synthetic plant-like slow + meso + fast components (P2, P3, P4)
-                    v = (
-                        60.0 * math.sin(2.0 * math.pi * (0.025 + 0.005 * i) * elapsed)
-                        + 35.0 * math.sin(2.0 * math.pi * (0.12 + 0.04 * i) * elapsed)
-                        + 15.0 * math.sin(2.0 * math.pi * (0.45 + 0.15 * i) * elapsed)
-                        + random.gauss(0.0, 5.0)
-                    )
-                    vals.append(v)
-                self.rate_estimator.record_packet(mono_t, self.num_channels, False)
-                self._put_item_to_queues((ts, mono_t, vals))
-                sample_idx += 1
-            self._set_status("Simulacao encerrada")
-            return
-
-        self._set_status("Leitura serial iniciada (detectando Hz...)")
-        while not self.stop_event.is_set():
-            try:
-                line = self._ser.readline()
-                if not line:
-                    continue
-                text = line.decode(errors="replace").strip()
-                if not text:
-                    continue
-                vals, n_det = self._parse_line_to_values(text)
-                mono_t = time.perf_counter()
-                ts = time.time()
-                has_nan = any(not math.isfinite(v) for v in vals)
-                self.rate_estimator.record_packet(mono_t, n_det, has_nan)
-                self._put_item_to_queues((ts, mono_t, vals))
-            except Exception as e:
-                if self.stop_event.is_set():
-                    break
-                logger.exception("Serial reading error: %s", e)
-                self._set_status("Erro de leitura serial - reconectando...")
-                self.close()
-                if self.stop_event.wait(recon_delay):
-                    break
-                self.connect()
-
-        self.close()
-        self._set_status("Leitura serial encerrada")
-
-
-# ----------------------------- THREAD: CHUNK CSV WRITER -----------------------------
-
-class ChunkWriter(threading.Thread):
-    """
-    Consumes write_queue and writes buffered chunks safely to per-channel CSV files.
-    Supports both standard LACEV-App-Cap layout (<base>/<run>/<ch>/*.csv) and direct
-    LacevApp v4 layout (<base>/raw/<measure_name>/*.csv).
-    """
-
-    def __init__(
-        self,
-        run_dir: str,
-        measurement_name: str,
-        run_name: str,
-        channel_names: list[str],
-        in_q: queue.Queue,
-        stop_event: threading.Event,
-        rate_estimator: SamplingRateEstimator,
-        lacev_v4_layout: bool = False,
-        status_cb=None,
-    ):
-        super().__init__(daemon=True)
-        self.run_dir = run_dir
-        self.measurement_name = measurement_name
-        self.run_name = run_name
-        self.channel_names = list(channel_names)
-        self.num_channels = len(self.channel_names)
-        self.in_q = in_q
-        self.stop_event = stop_event
-        self.rate_estimator = rate_estimator
-        self.lacev_v4_layout = bool(lacev_v4_layout)
-        self.status_cb = status_cb
-
-        self.buffers = [deque() for _ in range(self.num_channels)]
-        self.last_flush = time.time()
-        self.file_handles = [None] * self.num_channels
-        self.csv_writers = [None] * self.num_channels
-        self.output_paths: list[str] = []
-        self.total_written = 0
-        self._open_files()
-
-    def _set_status(self, msg: str) -> None:
-        if self.status_cb:
-            try:
-                self.status_cb(msg)
-            except Exception:
-                pass
-
-    def _open_files(self) -> None:
-        tsstr = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        for i, ch in enumerate(self.channel_names):
-            ch_safe = sanitize_filename(ch, f"C{i+1}")
-            if self.lacev_v4_layout:
-                # Directly consumable by LacevApp v4: <base_dir>/raw/<Class>/...
-                target_dir = self.run_dir
-                ensure_dir(target_dir)
-                fname = f"{self.run_name}_{ch_safe}_{tsstr}.csv"
-            else:
-                target_dir = os.path.join(self.run_dir, ch_safe)
-                ensure_dir(target_dir)
-                fname = f"{self.run_name}_{ch_safe}_{tsstr}.csv"
-
-            path = os.path.join(target_dir, fname)
-            file_exists = os.path.exists(path) and os.path.getsize(path) > 0
-            f = open(path, "a", newline="", encoding="utf-8")
-            w = csv.writer(f)
-            if not file_exists:
-                w.writerow(["timestamp", "value"])
-            self.file_handles[i] = f
-            self.csv_writers[i] = w
-            self.output_paths.append(path)
-            logger.info("File opened for writing: %s", path)
-        self._set_status(f"Arquivos prontos ({self.num_channels} canais)")
-
-    def _flush(self, force: bool = False) -> None:
-        now = time.time()
-        est_hz = max(10.0, self.rate_estimator.get_stats()["hz"])
-        dynamic_chunk_rows = int(est_hz * 8.0)
-
-        if not force and (now - self.last_flush) < FLUSH_INTERVAL_SECONDS:
-            if all(len(b) < dynamic_chunk_rows for b in self.buffers):
-                return
-
-        wrote_any = False
-        for i, b in enumerate(self.buffers):
-            if not b:
-                continue
-            w = self.csv_writers[i]
-            rows = []
-            while b:
-                ts, val = b.popleft()
-                rows.append((f"{ts:.6f}", f"{val:.6f}"))
-            w.writerows(rows)
-            self.total_written += len(rows)
-            wrote_any = True
-            try:
-                f = self.file_handles[i]
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        self.last_flush = now
-        if wrote_any:
-            self._set_status(f"Salvo {self.total_written} linhas")
-
-    def run(self) -> None:
-        self._set_status("Gravacao iniciada")
-        try:
-            while not self.stop_event.is_set() or not self.in_q.empty():
-                try:
-                    item = self.in_q.get(timeout=0.3)
-                    ts, _mono_t, vals = item
-                    for i in range(self.num_channels):
-                        self.buffers[i].append((ts, vals[i]))
-                except queue.Empty:
-                    pass
-                except Exception:
-                    logger.exception("Error receiving item for recording")
-                self._flush()
-            self._flush(force=True)
-        finally:
-            for f in self.file_handles:
-                try:
-                    if f:
-                        f.close()
-                except Exception:
-                    pass
-            self._set_status(f"Gravacao finalizada ({self.total_written} linhas salvas)")
-
-
-# ----------------------------- MAIN MODERN UI -----------------------------
 
 class LACEVAppCapUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LACEV-App-Cap - Plant Electrome Capture")
-        self.root.geometry("1120x800")
-        self.root.minsize(860, 640)
+        self.root.title("LACEV-App-Cap v2.2 - Plant Electrome Capture")
+        self.root.geometry("1180x830")
+        self.root.minsize(900, 660)
         self.root.configure(bg=PALETTE["bg"])
 
         self._load_window_icon()
 
         self.stop_event = threading.Event()
-        self.rate_estimator = SamplingRateEstimator(window_size=256)
+        self.rate_estimator = ce.SamplingRateEstimator(window_size=256)
 
-        # Worker references
-        self.serial_thread: SerialReader | None = None
-        self.writer_thread: ChunkWriter | None = None
+        self.serial_thread: ce.StreamReader | None = None
+        self.writer_thread: ce.ChunkWriter | None = None
         self.serial_stop: threading.Event | None = None
         self.writer_stop: threading.Event | None = None
 
-        # Capture state
         self.is_capturing = False
+        self.is_preflight = False
         self.capture_start_wall: float | None = None
         self.capture_end_wall: float | None = None
         self.active_run_dir: str | None = None
@@ -577,56 +200,68 @@ class LACEVAppCapUI:
         self.active_events: list[dict] = []
         self.event_marker_times: deque[float] = deque(maxlen=64)
 
-        # Rolling buffers (protected by buffer_lock, dynamically resized to detected Hz)
+        # Rolling plot & synchrony history buffers
         self._buffer_lock = threading.Lock()
-        self.active_channels = DEFAULT_CHANNELS
-        self.plot_buffers = [deque(maxlen=1200) for _ in range(MAX_CHANNELS)]
+        self.active_channels = ce.DEFAULT_CHANNELS
+        self.plot_buffers = [deque(maxlen=1200) for _ in range(ce.MAX_CHANNELS)]
         self.plot_time_buf: deque[float] = deque(maxlen=1200)
         self._current_buf_maxlen = 1200
+        self.sync_time_hist: deque[float] = deque(maxlen=180)
+        self.sync_r_hist: dict[int, deque[float]] = {k: deque(maxlen=180) for k in range(1, ce.MAX_CHANNELS)}
+        self.sync_coh_hist: dict[int, deque[float]] = {k: deque(maxlen=180) for k in range(1, ce.MAX_CHANNELS)}
+        self._latest_env: dict[str, float] = {}
 
-        # Thread-safe UI queues (ZERO direct widget mutation from worker threads)
+        # Thread-safe UI queues
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
 
-        # Timer IDs (prevents duplicate timer loops!)
+        # Scheduled timer handles
         self._port_refresh_job = None
         self._plot_job = None
         self._metrics_job = None
         self._queue_job = None
 
-        # UI variables
+        # Presets
+        self.presets = ce.load_all_presets()
+        self.preset_var = tk.StringVar(value=next(iter(self.presets.keys())))
+
+        # Settings variables
+        self.source_mode_var = tk.StringVar(value=SOURCE_OPTIONS[0])
         self.port_var = tk.StringVar()
-        self.baud_var = tk.StringVar(value=str(DEFAULT_BAUDRATE))
-        self.channels_var = tk.StringVar(value=str(DEFAULT_CHANNELS))
-        self.duration_var = tk.StringVar(value="1")
+        self.udp_port_var = tk.StringVar(value=str(ce.DEFAULT_UDP_PORT))
+        self.baud_var = tk.StringVar(value=str(ce.DEFAULT_BAUDRATE))
+        self.channels_var = tk.StringVar(value="Auto")
+        self.duration_var = tk.StringVar(value="60")
         self.repeats_var = tk.StringVar(value="1")
+        self.rotate_var = tk.StringVar(value="Off")
         self.measure_name_var = tk.StringVar(value="measurement")
         self.dir_var = tk.StringVar(value=os.getcwd())
         self.channel_names_var = tk.StringVar(value="C1,C2,C3,C4")
         self.mains_var = tk.StringVar(value="60 Hz (America)")
         self.graph_sec_var = tk.StringVar(value="10")
-        self.view_mode_var = tk.StringVar(value="Waveform")
+        self.view_mode_var = tk.StringVar(value=VIEW_OPTIONS[0])
         self.lacev_v4_mode_var = tk.BooleanVar(value=False)
         self.event_label_var = tk.StringVar(value="Stimulus_On")
+        self.light_on_state = True
 
         # Live telemetry variables
-        self.status_var = tk.StringVar(value="Pronto para captura.")
+        self.status_var = tk.StringVar(value="Pronto para captura ou Pre-Flight Check.")
         self.countdown_var = tk.StringVar(value="--:--")
         self.hz_badge_var = tk.StringVar(value="Sensor Hz: aguardando sinal...")
         self.alias_badge_var = tk.StringVar(value="Aliasing: --")
-        self.packets_var = tk.StringVar(value="Pacotes: 0 | Erros: 0 | Jitter: -- ms")
-        self.ch_health_var = tk.StringVar(value="Qualidade por canal: aguardando captura")
+        self.packets_var = tk.StringVar(value="Pacotes: 0 | Invalidos: 0 | Jitter: -- ms | Gaps: 0")
+        self.ch_health_var = tk.StringVar(value="Qualidade/Sincronia: aguardando captura")
 
-        # Per-channel visibility toggles
-        self.ch_visible_vars = [tk.BooleanVar(value=True) for _ in range(MAX_CHANNELS)]
+        self.ch_visible_vars = [tk.BooleanVar(value=True) for _ in range(ce.MAX_CHANNELS)]
 
         self._configure_styles()
         self._build_ui()
         self._setup_plot()
+        self._on_source_mode_changed()
         self._refresh_ports_once()
         self._schedule_port_refresh()
 
-        self._log("LACEV-App-Cap inicializado | Deteccao automatica de Hz e auditoria de aliasing LACEV v1.0 ativas.")
+        self._log("LACEV-App-Cap v2.2 inicializado | Auto-Hz, Auto-Canais, UDP Wi-Fi, Pre-Flight, Rotacao e Sincronia C1-Ck ativos.")
         self._queue_job = self.root.after(40, self._drain_ui_queues)
         self._plot_job = self.root.after(GRAPH_UPDATE_MS, self._schedule_plot_update)
         self._metrics_job = self.root.after(METRICS_UPDATE_MS, self._schedule_metrics_update)
@@ -661,6 +296,7 @@ class LACEVAppCapUI:
         style.configure("Card.TFrame", background=PALETTE["surface"])
         style.configure("SubCard.TFrame", background=PALETTE["surface_alt"])
 
+        style.configure("AppMuted.TLabel", background=PALETTE["bg"], foreground=PALETTE["fg_muted"], font=("DejaVu Sans", 9))
         style.configure("HeaderTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["fg"], font=title_font)
         style.configure("HeaderSub.TLabel", background=PALETTE["surface"], foreground=PALETTE["fg_muted"], font=("DejaVu Sans", 8))
         style.configure("CardTitle.TLabel", background=PALETTE["surface"], foreground=PALETTE["accent"], font=card_title)
@@ -670,14 +306,20 @@ class LACEVAppCapUI:
         style.configure("Countdown.TLabel", background=PALETTE["surface"], foreground=PALETTE["accent"], font=("DejaVu Sans Mono", 10, "bold"))
 
         style.configure(
+            "Treeview",
+            background=PALETTE["input_bg"], fieldbackground=PALETTE["input_bg"],
+            foreground=PALETTE["fg"], rowheight=24, font=("DejaVu Sans", 9),
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=PALETTE["surface"], foreground=PALETTE["accent"], font=("DejaVu Sans", 9, "bold"),
+        )
+
+        style.configure(
             "Modern.TEntry",
-            fieldbackground=PALETTE["input_bg"],
-            foreground=PALETTE["fg"],
-            insertcolor=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-            lightcolor=PALETTE["border"],
-            darkcolor=PALETTE["border"],
-            padding=(6, 4),
+            fieldbackground=PALETTE["input_bg"], foreground=PALETTE["fg"],
+            insertcolor=PALETTE["accent"], bordercolor=PALETTE["border"],
+            lightcolor=PALETTE["border"], darkcolor=PALETTE["border"], padding=(6, 4),
         )
         style.map(
             "Modern.TEntry",
@@ -688,12 +330,9 @@ class LACEVAppCapUI:
 
         style.configure(
             "Modern.TCombobox",
-            fieldbackground=PALETTE["input_bg"],
-            background=PALETTE["neutral_btn"],
-            foreground=PALETTE["fg"],
-            arrowcolor=PALETTE["fg"],
-            bordercolor=PALETTE["border"],
-            padding=(6, 4),
+            fieldbackground=PALETTE["input_bg"], background=PALETTE["neutral_btn"],
+            foreground=PALETTE["fg"], arrowcolor=PALETTE["fg"],
+            bordercolor=PALETTE["border"], padding=(6, 4),
         )
         style.map(
             "Modern.TCombobox",
@@ -707,107 +346,29 @@ class LACEVAppCapUI:
         self.root.option_add("*TCombobox*Listbox.selectBackground", PALETTE["accent"])
         self.root.option_add("*TCombobox*Listbox.selectForeground", PALETTE["accent_fg"])
 
-        style.configure(
-            "Card.TCheckbutton",
-            background=PALETTE["surface"],
-            foreground=PALETTE["fg"],
-            indicatorcolor=PALETTE["input_bg"],
-            padding=(4, 2),
-        )
-        style.map(
-            "Card.TCheckbutton",
-            background=[("active", PALETTE["surface"])],
-            indicatorcolor=[("selected", PALETTE["accent"])],
-        )
+        style.configure("Card.TCheckbutton", background=PALETTE["surface"], foreground=PALETTE["fg"], indicatorcolor=PALETTE["input_bg"], padding=(4, 2))
+        style.map("Card.TCheckbutton", background=[("active", PALETTE["surface"])], indicatorcolor=[("selected", PALETTE["accent"])])
+        style.configure("SubCard.TCheckbutton", background=PALETTE["surface_alt"], foreground=PALETTE["fg"], indicatorcolor=PALETTE["input_bg"], padding=(4, 2))
+        style.map("SubCard.TCheckbutton", background=[("active", PALETTE["surface_alt"])], indicatorcolor=[("selected", PALETTE["accent"])])
 
-        style.configure(
-            "SubCard.TCheckbutton",
-            background=PALETTE["surface_alt"],
-            foreground=PALETTE["fg"],
-            indicatorcolor=PALETTE["input_bg"],
-            padding=(4, 2),
-        )
-        style.map(
-            "SubCard.TCheckbutton",
-            background=[("active", PALETTE["surface_alt"])],
-            indicatorcolor=[("selected", PALETTE["accent"])],
-        )
+        for name, bg, fg, hover in (
+            ("Primary.TButton", PALETTE["accent"], PALETTE["accent_fg"], PALETTE["accent_hover"]),
+            ("Secondary.TButton", PALETTE["secondary"], PALETTE["fg"], PALETTE["secondary_hover"]),
+            ("Neutral.TButton", PALETTE["neutral_btn"], PALETTE["fg"], PALETTE["neutral_hover"]),
+            ("Danger.TButton", PALETTE["danger"], PALETTE["fg"], PALETTE["danger_hover"]),
+        ):
+            style.configure(name, background=bg, foreground=fg, font=bold_font, borderwidth=0, padding=(10, 6))
+            style.map(name, background=[("disabled", PALETTE["disabled_bg"]), ("active", hover)], foreground=[("disabled", PALETTE["disabled_fg"])])
 
-        style.configure(
-            "Primary.TButton",
-            background=PALETTE["accent"],
-            foreground=PALETTE["accent_fg"],
-            font=bold_font,
-            borderwidth=0,
-            padding=(12, 7),
-        )
-        style.map(
-            "Primary.TButton",
-            background=[("disabled", PALETTE["disabled_bg"]), ("active", PALETTE["accent_hover"])],
-            foreground=[("disabled", PALETTE["disabled_fg"])],
-        )
+        style.configure("Small.TButton", background=PALETTE["neutral_btn"], foreground=PALETTE["fg"], font=("DejaVu Sans", 8), borderwidth=0, padding=(7, 4))
+        style.map("Small.TButton", background=[("disabled", PALETTE["disabled_bg"]), ("active", PALETTE["neutral_hover"])], foreground=[("disabled", PALETTE["disabled_fg"])])
 
-        style.configure(
-            "Secondary.TButton",
-            background=PALETTE["secondary"],
-            foreground=PALETTE["fg"],
-            font=bold_font,
-            borderwidth=0,
-            padding=(10, 6),
-        )
-        style.map(
-            "Secondary.TButton",
-            background=[("disabled", PALETTE["disabled_bg"]), ("active", PALETTE["secondary_hover"])],
-            foreground=[("disabled", PALETTE["disabled_fg"])],
-        )
-
-        style.configure(
-            "Neutral.TButton",
-            background=PALETTE["neutral_btn"],
-            foreground=PALETTE["fg"],
-            font=bold_font,
-            borderwidth=0,
-            padding=(8, 5),
-        )
-        style.map(
-            "Neutral.TButton",
-            background=[("disabled", PALETTE["disabled_bg"]), ("active", PALETTE["neutral_hover"])],
-            foreground=[("disabled", PALETTE["disabled_fg"])],
-        )
-
-        style.configure(
-            "Danger.TButton",
-            background=PALETTE["danger"],
-            foreground=PALETTE["fg"],
-            font=bold_font,
-            borderwidth=0,
-            padding=(12, 7),
-        )
-        style.map(
-            "Danger.TButton",
-            background=[("disabled", PALETTE["disabled_bg"]), ("active", PALETTE["danger_hover"])],
-            foreground=[("disabled", PALETTE["disabled_fg"])],
-        )
-
-        style.configure(
-            "Modern.Horizontal.TProgressbar",
-            troughcolor=PALETTE["input_bg"],
-            background=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-            thickness=10,
-        )
-        style.configure(
-            "Modern.Vertical.TScrollbar",
-            background=PALETTE["neutral_btn"],
-            troughcolor=PALETTE["log_bg"],
-            bordercolor=PALETTE["log_bg"],
-            arrowcolor=PALETTE["fg_muted"],
-            relief="flat",
-        )
+        style.configure("Modern.Horizontal.TProgressbar", troughcolor=PALETTE["input_bg"], background=PALETTE["accent"], bordercolor=PALETTE["border"], thickness=10)
+        style.configure("Modern.Vertical.TScrollbar", background=PALETTE["neutral_btn"], troughcolor=PALETTE["log_bg"], bordercolor=PALETTE["log_bg"], arrowcolor=PALETTE["fg_muted"], relief="flat")
 
     def _make_card(self, parent, title: str, subtitle: str | None = None):
         outer = tk.Frame(parent, bg=PALETTE["surface"], highlightbackground=PALETTE["border"], highlightthickness=1)
-        inner = ttk.Frame(outer, padding=(12, 10), style="Card.TFrame")
+        inner = ttk.Frame(outer, padding=(12, 9), style="Card.TFrame")
         inner.pack(fill=tk.BOTH, expand=True)
 
         hdr = ttk.Frame(inner, style="Card.TFrame")
@@ -824,7 +385,7 @@ class LACEVAppCapUI:
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self.root, style="App.TFrame")
-        container.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+        container.pack(fill=tk.BOTH, expand=True, padx=12, pady=9)
 
         # --- Header Banner ---
         hdr_outer = tk.Frame(container, bg=PALETTE["surface"], highlightbackground=PALETTE["border"], highlightthickness=1)
@@ -839,7 +400,7 @@ class LACEVAppCapUI:
             if os.path.exists(logo_file):
                 im = Image.open(logo_file)
                 ow, oh = im.size
-                th = 46
+                th = 44
                 tw = max(1, int(ow * (th / oh)))
                 im = im.resize((tw, th), Image.Resampling.LANCZOS)
                 self.logo_img = ImageTk.PhotoImage(im)
@@ -852,170 +413,176 @@ class LACEVAppCapUI:
         ttk.Label(titles, text="LACEV-App-Cap", style="HeaderTitle.TLabel").pack(anchor="w")
         ttk.Label(
             titles,
-            text="Plant Electrome Capture | Auto-Hz Detection & Aliasing Audit (LACEV v1.0)",
+            text="Plant Electrome Capture v2.2 | Auto-Hz, Pre-Flight QA, Wi-Fi UDP & Live Synchrony",
             style="HeaderSub.TLabel",
         ).pack(anchor="w")
 
-        # Live Telemetry Badges (Right Header)
         right_h = ttk.Frame(hdr, style="Header.TFrame")
         right_h.pack(side=tk.RIGHT)
-
         badge_row = ttk.Frame(right_h, style="Header.TFrame")
         badge_row.pack(anchor="e")
 
         self.hz_badge = tk.Label(
-            badge_row,
-            textvariable=self.hz_badge_var,
-            font=("DejaVu Sans Mono", 9, "bold"),
-            bg=PALETTE["surface_alt"],
-            fg=PALETTE["fg_muted"],
-            padx=10,
-            pady=4,
+            badge_row, textvariable=self.hz_badge_var, font=("DejaVu Sans Mono", 9, "bold"),
+            bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"], padx=10, pady=4,
         )
         self.hz_badge.pack(side=tk.LEFT, padx=(0, 6))
 
         self.alias_badge = tk.Label(
-            badge_row,
-            textvariable=self.alias_badge_var,
-            font=("DejaVu Sans", 8, "bold"),
-            bg=PALETTE["surface_alt"],
-            fg=PALETTE["fg_muted"],
-            padx=10,
-            pady=4,
+            badge_row, textvariable=self.alias_badge_var, font=("DejaVu Sans", 8, "bold"),
+            bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"], padx=10, pady=4,
         )
         self.alias_badge.pack(side=tk.LEFT)
 
         ttk.Label(right_h, textvariable=self.packets_var, style="HeaderSub.TLabel").pack(anchor="e", pady=(3, 0))
 
-        # --- Settings & Controls Card ---
-        cfg_card, cfg = self._make_card(container, "1. Acquisition Settings", "Serial, tempo, canais e formato de saida")
+        # --- 1. Acquisition Settings Card ---
+        cfg_card, cfg = self._make_card(container, "1. Acquisition Settings", "Presets, entrada Serial/UDP, canais e resiliencia")
         cfg_card.pack(fill=tk.X, pady=(0, 8))
 
         for c_idx in (1, 3, 5, 7):
             cfg.columnconfigure(c_idx, weight=1)
 
-        # Row 0: Port, Update, Baudrate, Channels, Mains
-        ttk.Label(cfg, text="Port:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=3)
-        port_box = ttk.Frame(cfg, style="Card.TFrame")
-        port_box.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=3)
-        port_box.columnconfigure(0, weight=1)
-        self.port_cb = ttk.Combobox(port_box, textvariable=self.port_var, width=14, style="Modern.TCombobox")
-        self.port_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self.btn_refresh = ttk.Button(port_box, text="Refresh", command=self._refresh_ports_once, style="Neutral.TButton")
-        self.btn_refresh.grid(row=0, column=1, padx=(0, 4))
-        self.btn_drivers = ttk.Button(port_box, text="Driver ESP32", command=self._install_esp32_drivers, style="Neutral.TButton")
-        self.btn_drivers.grid(row=0, column=2)
-
-        ttk.Label(cfg, text="Baudrate:", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4), pady=3)
-        self.baud_cb = ttk.Combobox(
-            cfg, textvariable=self.baud_var, values=BAUDRATE_OPTIONS, state="readonly", width=10, style="Modern.TCombobox"
+        # Row 0: Presets + Source + Port/UDP
+        ttk.Label(cfg, text="Preset:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=3)
+        preset_box = ttk.Frame(cfg, style="Card.TFrame")
+        preset_box.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(0, 10), pady=3)
+        preset_box.columnconfigure(0, weight=1)
+        self.preset_cb = ttk.Combobox(
+            preset_box, textvariable=self.preset_var, values=list(self.presets.keys()),
+            state="readonly", style="Modern.TCombobox",
         )
-        self.baud_cb.grid(row=0, column=3, sticky="ew", padx=(0, 10), pady=3)
+        self.preset_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.preset_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_selected_preset())
+        self.btn_save_preset = ttk.Button(preset_box, text="Save", command=self._save_preset_dialog, style="Small.TButton")
+        self.btn_save_preset.grid(row=0, column=1, padx=(0, 4))
+        self.btn_del_preset = ttk.Button(preset_box, text="Del", command=self._delete_selected_preset, style="Small.TButton")
+        self.btn_del_preset.grid(row=0, column=2)
 
-        ttk.Label(cfg, text="Channels (1-8):", style="Card.TLabel").grid(row=0, column=4, sticky="w", padx=(0, 4), pady=3)
+        ttk.Label(cfg, text="Source:", style="Card.TLabel").grid(row=0, column=4, sticky="w", padx=(0, 4), pady=3)
+        self.source_cb = ttk.Combobox(
+            cfg, textvariable=self.source_mode_var, values=SOURCE_OPTIONS,
+            state="readonly", width=16, style="Modern.TCombobox",
+        )
+        self.source_cb.grid(row=0, column=5, sticky="ew", padx=(0, 10), pady=3)
+        self.source_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_source_mode_changed())
+
+        self.port_lbl = ttk.Label(cfg, text="Port:", style="Card.TLabel")
+        self.port_lbl.grid(row=0, column=6, sticky="w", padx=(0, 4), pady=3)
+        self.port_box = ttk.Frame(cfg, style="Card.TFrame")
+        self.port_box.grid(row=0, column=7, sticky="ew", pady=3)
+        self.port_box.columnconfigure(0, weight=1)
+
+        self.port_cb = ttk.Combobox(self.port_box, textvariable=self.port_var, width=13, style="Modern.TCombobox")
+        self.udp_entry = ttk.Entry(self.port_box, textvariable=self.udp_port_var, width=10, style="Modern.TEntry")
+        self.btn_refresh = ttk.Button(self.port_box, text="Refresh", command=self._refresh_ports_once, style="Small.TButton")
+        self.btn_drivers = ttk.Button(self.port_box, text="Driver ESP32", command=self._install_esp32_drivers, style="Small.TButton")
+
+        # Row 1: Baudrate, Channels (Auto / 1-8), Mains, Time/Reps/Rotate
+        ttk.Label(cfg, text="Baudrate:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=3)
+        self.baud_cb = ttk.Combobox(cfg, textvariable=self.baud_var, values=BAUDRATE_OPTIONS, state="readonly", width=10, style="Modern.TCombobox")
+        self.baud_cb.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=3)
+
+        ttk.Label(cfg, text="Channels:", style="Card.TLabel").grid(row=1, column=2, sticky="w", padx=(0, 4), pady=3)
         self.ch_spin = ttk.Combobox(
-            cfg, textvariable=self.channels_var, values=[str(i) for i in range(1, MAX_CHANNELS + 1)],
-            state="readonly", width=6, style="Modern.TCombobox"
+            cfg, textvariable=self.channels_var, values=["Auto"] + [str(i) for i in range(1, ce.MAX_CHANNELS + 1)],
+            state="readonly", width=7, style="Modern.TCombobox",
         )
-        self.ch_spin.grid(row=0, column=5, sticky="ew", padx=(0, 10), pady=3)
+        self.ch_spin.grid(row=1, column=3, sticky="ew", padx=(0, 10), pady=3)
 
-        ttk.Label(cfg, text="Mains:", style="Card.TLabel").grid(row=0, column=6, sticky="w", padx=(0, 4), pady=3)
-        ttk.Combobox(
-            cfg, textvariable=self.mains_var, values=["60 Hz (America)", "50 Hz (Europe)"],
-            state="readonly", width=14, style="Modern.TCombobox"
-        ).grid(row=0, column=7, sticky="ew", pady=3)
+        ttk.Label(cfg, text="Time (min) / Reps:", style="Card.TLabel").grid(row=1, column=4, sticky="w", padx=(0, 4), pady=3)
+        tr_box = ttk.Frame(cfg, style="Card.TFrame")
+        tr_box.grid(row=1, column=5, sticky="ew", padx=(0, 10), pady=3)
+        tr_box.columnconfigure(0, weight=1)
+        tr_box.columnconfigure(1, weight=1)
+        ttk.Entry(tr_box, textvariable=self.duration_var, width=7, style="Modern.TEntry").grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ttk.Entry(tr_box, textvariable=self.repeats_var, width=5, style="Modern.TEntry").grid(row=0, column=1, sticky="ew")
 
-        # Row 1: Duration, Repetitions, Analysis Name, Graph Window
-        ttk.Label(cfg, text="Time (min):", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=3)
-        ttk.Entry(cfg, textvariable=self.duration_var, width=8, style="Modern.TEntry").grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(cfg, text="Rotate (min) / Mains:", style="Card.TLabel").grid(row=1, column=6, sticky="w", padx=(0, 4), pady=3)
+        rm_box = ttk.Frame(cfg, style="Card.TFrame")
+        rm_box.grid(row=1, column=7, sticky="ew", pady=3)
+        rm_box.columnconfigure(0, weight=1)
+        rm_box.columnconfigure(1, weight=2)
+        self.rotate_cb = ttk.Combobox(rm_box, textvariable=self.rotate_var, values=ROTATE_OPTIONS, state="readonly", width=6, style="Modern.TCombobox")
+        self.rotate_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ttk.Combobox(rm_box, textvariable=self.mains_var, values=["60 Hz (America)", "50 Hz (Europe)"], state="readonly", width=13, style="Modern.TCombobox").grid(row=0, column=1, sticky="ew")
 
-        ttk.Label(cfg, text="Repetitions:", style="Card.TLabel").grid(row=1, column=2, sticky="w", padx=(0, 4), pady=3)
-        ttk.Entry(cfg, textvariable=self.repeats_var, width=8, style="Modern.TEntry").grid(row=1, column=3, sticky="ew", padx=(0, 10), pady=3)
+        # Row 2: Analysis Name, Channel Names, Save Folder
+        ttk.Label(cfg, text="Analysis Name:", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 4), pady=3)
+        ttk.Entry(cfg, textvariable=self.measure_name_var, width=16, style="Modern.TEntry").grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=3)
 
-        ttk.Label(cfg, text="Analysis Name:", style="Card.TLabel").grid(row=1, column=4, sticky="w", padx=(0, 4), pady=3)
-        ttk.Entry(cfg, textvariable=self.measure_name_var, width=16, style="Modern.TEntry").grid(row=1, column=5, sticky="ew", padx=(0, 10), pady=3)
+        ttk.Label(cfg, text="Channel Names:", style="Card.TLabel").grid(row=2, column=2, sticky="w", padx=(0, 4), pady=3)
+        ttk.Entry(cfg, textvariable=self.channel_names_var, style="Modern.TEntry").grid(row=2, column=3, columnspan=2, sticky="ew", padx=(0, 10), pady=3)
 
-        ttk.Label(cfg, text="Plot Window (s):", style="Card.TLabel").grid(row=1, column=6, sticky="w", padx=(0, 4), pady=3)
-        ttk.Combobox(
-            cfg, textvariable=self.graph_sec_var, values=["5", "10", "30", "60"],
-            state="readonly", width=8, style="Modern.TCombobox"
-        ).grid(row=1, column=7, sticky="ew", pady=3)
-
-        # Row 2: Channel names + Save folder + LacevApp v4 mode
-        ttk.Label(cfg, text="Channel Names:", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 4), pady=3)
-        ttk.Entry(cfg, textvariable=self.channel_names_var, style="Modern.TEntry").grid(
-            row=2, column=1, columnspan=3, sticky="ew", padx=(0, 10), pady=3
-        )
-
-        ttk.Label(cfg, text="Save Folder:", style="Card.TLabel").grid(row=2, column=4, sticky="w", padx=(0, 4), pady=3)
+        ttk.Label(cfg, text="Save Folder:", style="Card.TLabel").grid(row=2, column=5, sticky="e", padx=(0, 4), pady=3)
         dir_box = ttk.Frame(cfg, style="Card.TFrame")
-        dir_box.grid(row=2, column=5, columnspan=3, sticky="ew", pady=3)
+        dir_box.grid(row=2, column=6, columnspan=2, sticky="ew", pady=3)
         dir_box.columnconfigure(0, weight=1)
-        ttk.Entry(dir_box, textvariable=self.dir_var, state="readonly", style="Modern.TEntry").grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.btn_browse = ttk.Button(dir_box, text="Save to...", command=self._choose_dir, style="Neutral.TButton")
+        ttk.Entry(dir_box, textvariable=self.dir_var, state="readonly", style="Modern.TEntry").grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.btn_browse = ttk.Button(dir_box, text="Save to...", command=self._choose_dir, style="Small.TButton")
         self.btn_browse.grid(row=0, column=1)
 
-        # Row 3: Action buttons + Event marker + LacevApp v4 direct layout checkbox
+        # Row 3: Pre-Flight, Start/Stop, Event Marker, Light Toggle, LacevApp v4 Layout
         act_row = ttk.Frame(cfg, style="Card.TFrame")
-        act_row.grid(row=3, column=0, columnspan=8, sticky="ew", pady=(8, 0))
+        act_row.grid(row=3, column=0, columnspan=8, sticky="ew", pady=(7, 0))
+
+        self.preflight_btn = ttk.Button(act_row, text="Pre-Flight (5s)", command=self.run_preflight_check, style="Secondary.TButton")
+        self.preflight_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.start_btn = ttk.Button(act_row, text="Start Capture", command=self.start_capture, style="Primary.TButton")
         self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.stop_btn = ttk.Button(act_row, text="Stop Capture", command=self.stop_capture, state=tk.DISABLED, style="Danger.TButton")
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 14))
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 12))
 
-        ttk.Label(act_row, text="Event Marker:", style="Card.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(act_row, text="Event:", style="Card.TLabel").pack(side=tk.LEFT, padx=(0, 4))
         self.event_cb = ttk.Combobox(
-            act_row,
-            textvariable=self.event_label_var,
+            act_row, textvariable=self.event_label_var,
             values=["Baseline_Start", "Baseline_End", "Stimulus_On", "Stimulus_Off", "Watering", "Light_On", "Light_Off", "Artifact"],
-            width=15,
-            style="Modern.TCombobox",
+            width=14, style="Modern.TCombobox",
         )
         self.event_cb.pack(side=tk.LEFT, padx=(0, 4))
-        self.mark_btn = ttk.Button(act_row, text="Mark Event", command=self.mark_event, state=tk.DISABLED, style="Secondary.TButton")
-        self.mark_btn.pack(side=tk.LEFT, padx=(0, 14))
+        self.mark_btn = ttk.Button(act_row, text="Mark", command=self.mark_event, state=tk.DISABLED, style="Secondary.TButton")
+        self.mark_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.light_btn = ttk.Button(act_row, text="Light: ON", command=self.toggle_photoperiod_light, state=tk.DISABLED, style="Neutral.TButton")
+        self.light_btn.pack(side=tk.LEFT, padx=(0, 10))
 
         self.chk_v4 = ttk.Checkbutton(
-            act_row,
-            text="Salvar no formato LacevApp v4 (raw/<Analysis Name>/)",
-            variable=self.lacev_v4_mode_var,
-            style="Card.TCheckbutton",
+            act_row, text="Formato LacevApp v4 (raw/<Analysis>/)",
+            variable=self.lacev_v4_mode_var, style="Card.TCheckbutton",
         )
         self.chk_v4.pack(side=tk.RIGHT)
 
-        # --- Real-Time Plot & Signal QA Card ---
-        plot_card, plot_body = self._make_card(container, "2. Real-Time Monitor", "Waveform / Live PSD (P2-P5)")
+        # --- 2. Real-Time Monitor Card ---
+        plot_card, plot_body = self._make_card(container, "2. Real-Time Monitor", "Waveform / Live PSD (P2-P5) / Synchrony (C1 vs Ch)")
         plot_card.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
         plot_toolbar = ttk.Frame(plot_body, padding=(8, 4), style="SubCard.TFrame")
         plot_toolbar.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(plot_toolbar, text="View:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Combobox(
-            plot_toolbar, textvariable=self.view_mode_var,
-            values=["Waveform", "Live PSD (P2-P5)"], state="readonly", width=16, style="Modern.TCombobox"
-        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Label(plot_toolbar, text="View:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(plot_toolbar, textvariable=self.view_mode_var, values=VIEW_OPTIONS, state="readonly", width=22, style="Modern.TCombobox").pack(side=tk.LEFT, padx=(0, 10))
 
-        ttk.Label(plot_toolbar, text="Channels:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(plot_toolbar, text="Win (s):", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(plot_toolbar, textvariable=self.graph_sec_var, values=["5", "10", "30", "60"], state="readonly", width=5, style="Modern.TCombobox").pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Label(plot_toolbar, text="Ch:", style="SubCard.TLabel").pack(side=tk.LEFT, padx=(0, 3))
         self.ch_toggle_frame = ttk.Frame(plot_toolbar, style="SubCard.TFrame")
         self.ch_toggle_frame.pack(side=tk.LEFT)
         self.ch_checkbuttons: list[ttk.Checkbutton] = []
-        for i in range(MAX_CHANNELS):
-            cb = ttk.Checkbutton(
-                self.ch_toggle_frame, text=f"C{i+1}", variable=self.ch_visible_vars[i], style="SubCard.TCheckbutton"
-            )
+        for i in range(ce.MAX_CHANNELS):
+            cb = ttk.Checkbutton(self.ch_toggle_frame, text=f"C{i+1}", variable=self.ch_visible_vars[i], style="SubCard.TCheckbutton")
             self.ch_checkbuttons.append(cb)
-        self._rebuild_channel_toggles(DEFAULT_CHANNELS, ["C1", "C2", "C3", "C4"])
+        self._rebuild_channel_toggles(ce.DEFAULT_CHANNELS, ["C1", "C2", "C3", "C4"])
 
         ttk.Label(plot_toolbar, textvariable=self.ch_health_var, style="SubCard.TLabel").pack(side=tk.RIGHT, padx=(8, 0))
 
         self.plot_host = ttk.Frame(plot_body, style="Card.TFrame")
         self.plot_host.pack(fill=tk.BOTH, expand=True)
 
-        # --- Status, Progress & Log Card ---
-        log_card, log_body = self._make_card(container, "3. Status & Log", "Eventos e progresso")
+        # --- 3. Status, Progress & Log Card ---
+        log_card, log_body = self._make_card(container, "3. Status & Log", "Eventos, gaps e telemetria")
         log_card.pack(fill=tk.X)
 
         st_row = ttk.Frame(log_body, style="Card.TFrame")
@@ -1029,23 +596,31 @@ class LACEVAppCapUI:
         log_frame = ttk.Frame(log_body, style="Card.TFrame")
         log_frame.pack(fill=tk.X)
         self.log_text = tk.Text(
-            log_frame,
-            height=5,
-            state=tk.DISABLED,
-            wrap="word",
-            bg=PALETTE["log_bg"],
-            fg=PALETTE["log_fg"],
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=PALETTE["border"],
-            font=("DejaVu Sans Mono", 8),
-            padx=6,
-            pady=4,
+            log_frame, height=5, state=tk.DISABLED, wrap="word",
+            bg=PALETTE["log_bg"], fg=PALETTE["log_fg"], relief="flat",
+            highlightthickness=1, highlightbackground=PALETTE["border"],
+            font=("DejaVu Sans Mono", 8), padx=6, pady=4,
         )
         sb = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview, style="Modern.Vertical.TScrollbar")
         self.log_text.config(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    def _on_source_mode_changed(self) -> None:
+        is_udp = self.source_mode_var.get() == "UDP Stream (Wi-Fi)"
+        for w in (self.port_cb, self.udp_entry, self.btn_refresh, self.btn_drivers):
+            w.grid_forget()
+        if is_udp:
+            self.port_lbl.config(text="UDP Port:")
+            self.udp_entry.grid(row=0, column=0, sticky="ew")
+            self.baud_cb.config(state=tk.DISABLED)
+        else:
+            self.port_lbl.config(text="Port:")
+            self.port_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            self.btn_refresh.grid(row=0, column=1, padx=(0, 4))
+            self.btn_drivers.grid(row=0, column=2)
+            if not self.is_capturing:
+                self.baud_cb.config(state="readonly")
 
     def _rebuild_channel_toggles(self, n_channels: int, names: list[str]) -> None:
         for i, cb in enumerate(self.ch_checkbuttons):
@@ -1055,7 +630,64 @@ class LACEVAppCapUI:
                 cb.config(text=label)
                 cb.pack(side=tk.LEFT, padx=3)
 
-    # ----------------------------- THREAD-SAFE UI QUEUES -----------------------------
+    # ----------------------------- PRESETS -----------------------------
+
+    def _apply_selected_preset(self) -> None:
+        name = self.preset_var.get()
+        cfg = self.presets.get(name)
+        if not cfg:
+            return
+        self.source_mode_var.set(cfg.get("source_mode", SOURCE_OPTIONS[0]))
+        self.baud_var.set(str(cfg.get("baudrate", ce.DEFAULT_BAUDRATE)))
+        self.udp_port_var.set(str(cfg.get("udp_port", ce.DEFAULT_UDP_PORT)))
+        self.channels_var.set(str(cfg.get("channels", "Auto")))
+        self.channel_names_var.set(str(cfg.get("channel_names", "C1,C2,C3,C4")))
+        self.duration_var.set(str(cfg.get("duration_min", "60")))
+        self.repeats_var.set(str(cfg.get("repeats", "1")))
+        self.mains_var.set(str(cfg.get("mains", "60 Hz (America)")))
+        self.graph_sec_var.set(str(cfg.get("graph_sec", "10")))
+        self.rotate_var.set(str(cfg.get("rotate_min", "Off")))
+        self.lacev_v4_mode_var.set(bool(cfg.get("lacev_v4_layout", False)))
+        self._on_source_mode_changed()
+        self._log(f"Preset carregado: {name}")
+
+    def _save_preset_dialog(self) -> None:
+        name = simpledialog.askstring("Salvar Preset", "Nome do perfil de experimento:", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        data = {
+            "source_mode": self.source_mode_var.get(),
+            "baudrate": self.baud_var.get(),
+            "udp_port": self.udp_port_var.get(),
+            "channels": self.channels_var.get(),
+            "channel_names": self.channel_names_var.get(),
+            "duration_min": self.duration_var.get(),
+            "repeats": self.repeats_var.get(),
+            "mains": self.mains_var.get(),
+            "graph_sec": self.graph_sec_var.get(),
+            "rotate_min": self.rotate_var.get(),
+            "lacev_v4_layout": bool(self.lacev_v4_mode_var.get()),
+        }
+        ce.save_user_preset(name, data)
+        self.presets = ce.load_all_presets()
+        self.preset_cb["values"] = list(self.presets.keys())
+        self.preset_var.set(name)
+        self._log(f"Preset salvo: {name}")
+
+    def _delete_selected_preset(self) -> None:
+        name = self.preset_var.get()
+        if name in ce.BUILTIN_PRESETS:
+            messagebox.showinfo("Preset Padrao", "Presets internos nao podem ser removidos.", parent=self.root)
+            return
+        if ce.delete_user_preset(name):
+            self.presets = ce.load_all_presets()
+            keys = list(self.presets.keys())
+            self.preset_cb["values"] = keys
+            self.preset_var.set(keys[0])
+            self._log(f"Preset removido: {name}")
+
+    # ----------------------------- THREAD-SAFE QUEUES -----------------------------
 
     def _log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -1067,17 +699,15 @@ class LACEVAppCapUI:
         self._log(msg)
 
     def _set_status_silent(self, msg: str) -> None:
-        """Updates status label without flooding the log text widget."""
         self.ui_queue.put(("status", str(msg)))
 
-    def _set_buttons_state(self, capturing: bool) -> None:
-        self.ui_queue.put(("buttons", bool(capturing)))
+    def _set_buttons_state(self, busy: bool) -> None:
+        self.ui_queue.put(("buttons", bool(busy)))
 
     def _set_progress(self, value: float, countdown_text: str | None = None) -> None:
         self.ui_queue.put(("progress", (float(value), countdown_text)))
 
     def _drain_ui_queues(self) -> None:
-        # 1. Batch log inserts & cap maximum retained lines to avoid memory growth in 24h runs
         batch: list[str] = []
         for _ in range(150):
             try:
@@ -1091,17 +721,17 @@ class LACEVAppCapUI:
                 self.log_text.insert(tk.END, "\n".join(batch) + "\n")
                 line_count = int(self.log_text.index("end-1c").split(".")[0])
                 if line_count > MAX_LOG_LINES:
-                    excess = line_count - MAX_LOG_LINES
-                    self.log_text.delete("1.0", f"{excess}.0")
+                    self.log_text.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
                 self.log_text.see(tk.END)
                 self.log_text.config(state=tk.DISABLED)
             except Exception:
                 pass
 
-        # 2. Drain UI state updates
         latest_status = None
         latest_progress = None
         latest_buttons = None
+        extra_actions = []
+
         while True:
             try:
                 kind, payload = self.ui_queue.get_nowait()
@@ -1113,6 +743,8 @@ class LACEVAppCapUI:
                 latest_progress = payload
             elif kind == "buttons":
                 latest_buttons = payload
+            else:
+                extra_actions.append((kind, payload))
 
         if latest_status is not None:
             self.status_var.set(latest_status)
@@ -1126,36 +758,46 @@ class LACEVAppCapUI:
         if latest_buttons is not None:
             if latest_buttons:
                 self.start_btn.config(state=tk.DISABLED)
+                self.preflight_btn.config(state=tk.DISABLED)
                 self.stop_btn.config(state=tk.NORMAL)
-                self.mark_btn.config(state=tk.NORMAL)
+                self.mark_btn.config(state=tk.NORMAL if self.is_capturing else tk.DISABLED)
+                self.light_btn.config(state=tk.NORMAL if self.is_capturing else tk.DISABLED)
                 self.port_cb.config(state=tk.DISABLED)
+                self.source_cb.config(state=tk.DISABLED)
                 self.baud_cb.config(state=tk.DISABLED)
                 self.ch_spin.config(state=tk.DISABLED)
+                self.rotate_cb.config(state=tk.DISABLED)
                 self.btn_browse.config(state=tk.DISABLED)
                 self.chk_v4.config(state=tk.DISABLED)
             else:
                 self.start_btn.config(state=tk.NORMAL)
+                self.preflight_btn.config(state=tk.NORMAL)
                 self.stop_btn.config(state=tk.DISABLED)
                 self.mark_btn.config(state=tk.DISABLED)
+                self.light_btn.config(state=tk.DISABLED)
                 self.port_cb.config(state="normal")
-                self.baud_cb.config(state="readonly")
+                self.source_cb.config(state="readonly")
                 self.ch_spin.config(state="readonly")
+                self.rotate_cb.config(state="readonly")
                 self.btn_browse.config(state=tk.NORMAL)
                 self.chk_v4.config(state=tk.NORMAL)
+                self._on_source_mode_changed()
+
+        for kind, payload in extra_actions:
+            if kind == "channels_update":
+                n_ch, names = payload
+                self._rebuild_channel_toggles(n_ch, names)
+            elif kind == "preflight_report":
+                PreFlightReportDialog(self.root, payload)
 
         self._queue_job = self.root.after(40, self._drain_ui_queues)
 
     # ----------------------------- PLOTTING & LIVE METRICS -----------------------------
 
     def _setup_plot(self) -> None:
-        self.fig = Figure(figsize=(10, 4.0), dpi=100, facecolor=PALETTE["surface"])
+        self.fig = Figure(figsize=(10.5, 4.0), dpi=100, facecolor=PALETTE["surface"])
         self.ax = self.fig.add_subplot(111)
         self._style_axes()
-        self.lines = []
-        for i in range(MAX_CHANNELS):
-            line, = self.ax.plot([], [], label=f"C{i+1}", linewidth=1.2, color=CHANNEL_COLORS[i])
-            self.lines.append(line)
-
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_host)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
@@ -1178,10 +820,18 @@ class LACEVAppCapUI:
     def _get_mains_hz(self) -> float:
         return 50.0 if "50" in self.mains_var.get() else 60.0
 
+    def _parse_channel_names(self, raw_text: str, n_ch: int) -> list[str]:
+        names = [c.strip() for c in (raw_text or "").split(",") if c.strip()]
+        while len(names) < n_ch:
+            names.append(f"C{len(names) + 1}")
+        return names[:n_ch]
+
+    def _get_channel_names_list(self, n_ch: int) -> list[str]:
+        return self._parse_channel_names(self.channel_names_var.get(), n_ch)
+
     def _ensure_buffer_capacity(self, detected_hz: float) -> None:
-        """Dynamically resizes rolling plot buffers to match the auto-detected sensor Hz."""
         graph_s = self._get_graph_seconds()
-        eff_hz = detected_hz if detected_hz >= 1.0 else DEFAULT_SIM_HZ
+        eff_hz = detected_hz if detected_hz >= 1.0 else ce.DEFAULT_SIM_HZ
         desired = max(200, min(60000, int(math.ceil(eff_hz * graph_s * 1.15))))
         if abs(desired - self._current_buf_maxlen) > max(50, int(0.15 * self._current_buf_maxlen)):
             with self._buffer_lock:
@@ -1196,14 +846,15 @@ class LACEVAppCapUI:
         total_p = stats["total_packets"]
         bad_p = stats["bad_packets"]
         det_ch = stats["detected_channels"]
+        gaps = stats["total_gaps"]
 
-        if self.is_capturing and hz > 0.0:
+        if (self.is_capturing or self.is_preflight) and hz > 0.0:
             self._ensure_buffer_capacity(hz)
             self.hz_badge_var.set(f"Sensor Hz: {hz:.2f} Hz (auto)")
             self.hz_badge.config(bg=PALETTE["ok_bg"], fg=PALETTE["ok_fg"])
 
             mains_hz = self._get_mains_hz()
-            f_alias = compute_mains_alias_hz(hz, mains_hz)
+            f_alias = ce.compute_mains_alias_hz(hz, mains_hz)
             if hz < 10.0:
                 self.alias_badge_var.set(f"ALERTA fs baixa (<10 Hz) | Alias {f_alias:.2f} Hz")
                 self.alias_badge.config(bg=PALETTE["err_bg"], fg=PALETTE["err_fg"])
@@ -1217,42 +868,65 @@ class LACEVAppCapUI:
                 self.alias_badge_var.set(f"Espectro P0-P5 Limpo (Alias {f_alias:.1f} Hz)")
                 self.alias_badge.config(bg=PALETTE["ok_bg"], fg=PALETTE["ok_fg"])
 
-            ch_note = f" | Canais lidos: {det_ch}" if det_ch else ""
-            self.packets_var.set(f"Pacotes: {total_p:,} | Invalidos: {bad_p} | Jitter: {jitter_ms:.2f} ms{ch_note}")
+            env_txt = ""
+            if "temp_c" in self._latest_env:
+                env_txt += f" | T={self._latest_env['temp_c']:.1f}C"
+            if "rh_pct" in self._latest_env:
+                env_txt += f" RH={self._latest_env['rh_pct']:.0f}%"
+            ch_txt = f" | Ch:{det_ch}" if det_ch else ""
+            self.packets_var.set(
+                f"Pacotes: {total_p:,} | Invalidos: {bad_p} | Jitter: {jitter_ms:.2f} ms | Gaps: {gaps}{ch_txt}{env_txt}"
+            )
 
-            # Per-channel live signal health check (flatline / extreme spike detection)
             with self._buffer_lock:
                 n_ch = self.active_channels
-                health_parts = []
-                for i in range(n_ch):
-                    buf = self.plot_buffers[i]
-                    if len(buf) < 10:
-                        continue
-                    arr = np.fromiter(buf, dtype=np.float64)
-                    finite = arr[np.isfinite(arr)]
-                    if finite.size < 5:
-                        health_parts.append(f"C{i+1}: NaN")
-                        continue
-                    std_v = float(np.std(finite))
-                    med = float(np.median(finite))
-                    mad = float(np.median(np.abs(finite - med))) + 1e-9
-                    spikes = int(np.sum(np.abs(finite - med) > SPIKE_MAD_MULT * mad))
-                    if std_v < 1e-6:
-                        health_parts.append(f"C{i+1}: FLATLINE")
-                    elif spikes > max(3, int(0.05 * finite.size)):
-                        health_parts.append(f"C{i+1}: SPIKES({spikes})")
-                    else:
-                        health_parts.append(f"C{i+1}: OK(sd={std_v:.1f})")
-                if health_parts:
-                    self.ch_health_var.set(" | ".join(health_parts))
-        elif not self.is_capturing:
-            if total_p == 0:
-                self.hz_badge_var.set("Sensor Hz: aguardando sinal...")
-                self.hz_badge.config(bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"])
-                self.alias_badge_var.set("Aliasing: --")
-                self.alias_badge.config(bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"])
+                ch_arrays = [
+                    np.fromiter(self.plot_buffers[i], dtype=np.float64) if self.plot_buffers[i] else np.empty(0)
+                    for i in range(n_ch)
+                ]
+                latest_t = self.plot_time_buf[-1] if self.plot_time_buf else 0.0
 
-        # Update countdown & progress smoothly without spamming log
+            # Live per-channel QA & cross-organ synchrony (C1 vs Ck)
+            health_parts = []
+            for i in range(n_ch):
+                arr = ch_arrays[i]
+                if arr.size < 10:
+                    continue
+                fin = arr[np.isfinite(arr)]
+                if fin.size < 5:
+                    health_parts.append(f"C{i+1}:NaN")
+                    continue
+                sd = float(np.std(fin))
+                med = float(np.median(fin))
+                mad = float(np.median(np.abs(fin - med))) + 1e-9
+                sp = int(np.sum(np.abs(fin - med) > ce.SPIKE_MAD_MULT * mad))
+                if sd < 1e-6:
+                    health_parts.append(f"C{i+1}:FLAT")
+                elif sp > max(3, int(0.05 * fin.size)):
+                    health_parts.append(f"C{i+1}:SPK({sp})")
+                else:
+                    health_parts.append(f"C{i+1}:OK")
+
+            sync_map = ce.compute_live_synchrony(ch_arrays, hz, ref_idx=0) if n_ch >= 2 else {}
+            if sync_map and latest_t > 0.0:
+                self.sync_time_hist.append(latest_t)
+                sync_summary = []
+                for k, vals in sync_map.items():
+                    self.sync_r_hist[k].append(vals["pearson_r"])
+                    self.sync_coh_hist[k].append(vals["bio_coherence"])
+                    if math.isfinite(vals["pearson_r"]):
+                        sync_summary.append(f"r1-{k+1}={vals['pearson_r']:+.2f}")
+                if sync_summary:
+                    health_parts.append("Sync(" + ",".join(sync_summary[:3]) + ")")
+
+            if health_parts:
+                self.ch_health_var.set(" | ".join(health_parts))
+        elif not self.is_capturing and not self.is_preflight and total_p == 0:
+            self.hz_badge_var.set("Sensor Hz: aguardando sinal...")
+            self.hz_badge.config(bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"])
+            self.alias_badge_var.set("Aliasing: --")
+            self.alias_badge.config(bg=PALETTE["surface_alt"], fg=PALETTE["fg_muted"])
+
         if self.is_capturing and self.capture_start_wall and self.capture_end_wall:
             now_w = time.time()
             total = max(self.capture_end_wall - self.capture_start_wall, 0.001)
@@ -1262,7 +936,7 @@ class LACEVAppCapUI:
             hrs, mins = divmod(mins, 60)
             cd_str = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
             self._set_progress(perc, f"Restante: {cd_str} ({perc:.1f}%)")
-            self._set_status_silent(f"Capturando em tempo real ({hz:.1f} Hz) - restante {cd_str}")
+            self._set_status_silent(f"Capturando ({hz:.1f} Hz | {self.active_channels} ch) - restante {cd_str}")
 
         self._metrics_job = self.root.after(METRICS_UPDATE_MS, self._schedule_metrics_update)
 
@@ -1270,17 +944,10 @@ class LACEVAppCapUI:
         self._update_plot()
         self._plot_job = self.root.after(GRAPH_UPDATE_MS, self._schedule_plot_update)
 
-    def _get_channel_names_list(self, n_ch: int) -> list[str]:
-        names = [c.strip() for c in self.channel_names_var.get().split(",") if c.strip()]
-        while len(names) < n_ch:
-            names.append(f"C{len(names) + 1}")
-        return names[:n_ch]
-
     def _update_plot(self) -> None:
         view_mode = self.view_mode_var.get()
         graph_s = self._get_graph_seconds()
-        stats = self.rate_estimator.get_stats()
-        hz = stats["hz"]
+        hz = self.rate_estimator.get_stats()["hz"]
 
         with self._buffer_lock:
             n_ch = self.active_channels
@@ -1298,51 +965,70 @@ class LACEVAppCapUI:
             self._style_axes()
 
             if view_mode == "Live PSD (P2-P5)" and hz >= 2.0 and t_arr.size >= 32:
-                # Live Power Spectral Density on rolling buffer with P2-P5 band overlays
                 for bname, fl, fh, col in PLANT_BANDS_LIVE:
                     if fl < 0.5 * hz:
-                        self.ax.axvspan(fl, min(fh, 0.5 * hz), color=col, alpha=0.10, label=None)
+                        self.ax.axvspan(fl, min(fh, 0.5 * hz), color=col, alpha=0.10)
                         self.ax.text(
                             math.sqrt(fl * min(fh, 0.5 * hz)), 0.96, bname,
                             transform=self.ax.get_xaxis_transform(),
                             color=col, fontsize=8, fontweight="bold", ha="center", va="top",
                         )
-
-                plotted_any = False
+                plotted = False
                 for i in range(n_ch):
                     if not self.ch_visible_vars[i].get():
                         continue
                     y = ch_arrays[i]
                     valid = np.isfinite(y)
-                    if np.sum(valid) < 32:
+                    if int(np.sum(valid)) < 32:
                         continue
-                    yv = y[valid]
-                    yv = yv - np.mean(yv)
+                    yv = y[valid] - np.mean(y[valid])
                     win = np.hanning(yv.size)
                     yf = np.fft.rfft(yv * win)
                     freqs = np.fft.rfftfreq(yv.size, d=1.0 / hz)
                     psd = (np.abs(yf) ** 2) / (hz * np.sum(win ** 2) + 1e-12)
                     mask = (freqs >= 0.01) & (freqs <= min(5.0, 0.5 * hz))
                     if np.any(mask):
-                        self.ax.semilogy(
-                            freqs[mask], np.maximum(psd[mask], 1e-12),
-                            linewidth=1.2, color=CHANNEL_COLORS[i], label=ch_names[i],
-                        )
-                        plotted_any = True
-
+                        self.ax.semilogy(freqs[mask], np.maximum(psd[mask], 1e-12), linewidth=1.2, color=CHANNEL_COLORS[i], label=ch_names[i])
+                        plotted = True
                 self.ax.set_xscale("log")
                 self.ax.set_xlim(0.01, min(5.0, max(1.0, 0.5 * hz)))
                 self.ax.set_xlabel("Frequency (Hz, log scale)")
                 self.ax.set_ylabel("PSD (unit^2/Hz)")
                 self.ax.set_title(f"Live Power Spectrum (fs = {hz:.2f} Hz | Window = {graph_s:.0f} s)")
-                if plotted_any:
+                if plotted:
                     self.ax.legend(loc="lower left", fontsize=8, facecolor=PALETTE["surface"], edgecolor=PALETTE["border"], labelcolor=PALETTE["fg"])
+
+            elif view_mode == "Live Synchrony (C1 vs Ch)":
+                plotted = False
+                if len(self.sync_time_hist) >= 2 and n_ch >= 2:
+                    ts_sync = np.fromiter(self.sync_time_hist, dtype=np.float64)
+                    t_rel = ts_sync - ts_sync[-1]
+                    ref_name = ch_names[0]
+                    for k in range(1, n_ch):
+                        if not self.ch_visible_vars[k].get():
+                            continue
+                        r_vals = np.fromiter(self.sync_r_hist[k], dtype=np.float64)
+                        c_vals = np.fromiter(self.sync_coh_hist[k], dtype=np.float64)
+                        m_len = min(t_rel.size, r_vals.size)
+                        if m_len >= 2:
+                            self.ax.plot(t_rel[-m_len:], r_vals[-m_len:], linewidth=1.4, color=CHANNEL_COLORS[k], label=f"r({ref_name},{ch_names[k]})")
+                            plotted = True
+                        m_len_c = min(t_rel.size, c_vals.size)
+                        if m_len_c >= 2 and np.any(np.isfinite(c_vals[-m_len_c:])):
+                            self.ax.plot(t_rel[-m_len_c:], c_vals[-m_len_c:], linewidth=1.0, linestyle="--", alpha=0.8, color=CHANNEL_COLORS[k], label=f"Coh({ref_name},{ch_names[k]})")
+                self.ax.axhline(0.0, color=PALETTE["fg_muted"], linewidth=0.8, alpha=0.6)
+                self.ax.set_ylim(-1.05, 1.05)
+                self.ax.set_xlabel("Time Relative to Now (s)")
+                self.ax.set_ylabel("Correlation r [-1,1] / Coherence [0,1]")
+                self.ax.set_title(f"Live Cross-Organ Synchrony ({ch_names[0]} vs Channels | Bio 0.008-3.5 Hz)")
+                if plotted:
+                    self.ax.legend(loc="lower left", fontsize=8, ncol=2, facecolor=PALETTE["surface"], edgecolor=PALETTE["border"], labelcolor=PALETTE["fg"])
+
             else:
-                # Waveform view (time relative to most recent sample in seconds)
-                plotted_any = False
+                plotted = False
                 if t_arr.size > 0:
                     t_latest = t_arr[-1]
-                    t_rel = t_arr - t_latest  # [-graph_s, 0]
+                    t_rel = t_arr - t_latest
                     keep = t_rel >= -graph_s
                     t_plot = t_rel[keep]
                     for i in range(n_ch):
@@ -1350,37 +1036,29 @@ class LACEVAppCapUI:
                             continue
                         y = ch_arrays[i]
                         if y.size == t_arr.size:
-                            self.ax.plot(
-                                t_plot, y[keep],
-                                linewidth=1.15, color=CHANNEL_COLORS[i], label=ch_names[i],
-                            )
-                            plotted_any = True
-
+                            self.ax.plot(t_plot, y[keep], linewidth=1.15, color=CHANNEL_COLORS[i], label=ch_names[i])
+                            plotted = True
                     for mt in markers:
                         m_rel = mt - t_latest
                         if -graph_s <= m_rel <= 0.0:
                             self.ax.axvline(m_rel, color="#fbbf24", linestyle=":", linewidth=1.2, alpha=0.85)
-
-                    self.ax.set_xlim(-graph_s, 0.0)
-                else:
-                    self.ax.set_xlim(-graph_s, 0.0)
-
+                self.ax.set_xlim(-graph_s, 0.0)
                 hz_txt = f" | {hz:.2f} Hz" if hz > 0.0 else ""
                 self.ax.set_title(f"Plant Electrome Waveform (last {graph_s:.0f} s{hz_txt})")
                 self.ax.set_xlabel("Time Relative to Now (s)")
                 self.ax.set_ylabel("Amplitude")
-                if plotted_any:
+                if plotted:
                     self.ax.legend(loc="upper right", fontsize=8, facecolor=PALETTE["surface"], edgecolor=PALETTE["border"], labelcolor=PALETTE["fg"])
 
-            self.fig.tight_layout(pad=1.0)
+            self.fig.tight_layout(pad=0.9)
             self.canvas.draw_idle()
         except Exception:
             pass
 
-    # ----------------------------- PORT MANAGEMENT (BUG-FIXED) -----------------------------
+    # ----------------------------- PORTS, DRIVERS & FILE LOGS -----------------------------
 
     def _refresh_ports_once(self) -> None:
-        ports = list_serial_ports()
+        ports = ce.list_serial_ports()
         self.port_cb["values"] = ports
         if ports and (not self.port_cb.get() or self.port_cb.get() not in ports):
             self.port_cb.set(ports[0])
@@ -1391,7 +1069,7 @@ class LACEVAppCapUI:
                 self.root.after_cancel(self._port_refresh_job)
             except Exception:
                 pass
-        if not self.is_capturing:
+        if not self.is_capturing and not self.is_preflight:
             self._refresh_ports_once()
         self._port_refresh_job = self.root.after(PORT_REFRESH_MS, self._schedule_port_refresh)
 
@@ -1401,7 +1079,6 @@ class LACEVAppCapUI:
             self.dir_var.set(d)
 
     def _install_esp32_drivers(self) -> None:
-        """Instala drivers USB-Serial do ESP32 (CP210x + CH340/CH341) no Windows ou orienta no Linux."""
         if platform.system() != "Windows":
             messagebox.showinfo(
                 "Drivers ESP32 (Linux)",
@@ -1411,8 +1088,6 @@ class LACEVAppCapUI:
                 "e faca logout/login novamente."
             )
             return
-
-        # Procura o script de instalacao de drivers ao lado do executavel ou na pasta do projeto
         app_root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
         candidates = [
             app_root / "drivers" / "install_drivers_windows.bat",
@@ -1428,38 +1103,63 @@ class LACEVAppCapUI:
             except Exception as e:
                 messagebox.showerror("Erro", f"Nao foi possivel iniciar o instalador de drivers: {e}")
                 return
-
         messagebox.showinfo(
             "Drivers ESP32 (Windows)",
-            "Pasta 'drivers' nao encontrada junto ao executavel.\n\n"
-            "Para instalar automaticamente os drivers Silicon Labs CP210x e WCH CH340/CH341, "
-            "utilize o instalador LacevAppCap-Setup-x64.exe disponivel na pagina de Releases do GitHub."
+            "Utilize o instalador LacevAppCap-Setup-x64.exe na pagina de Releases do GitHub para instalar automaticamente os drivers CP210x e CH340/CH341."
         )
 
-    # ----------------------------- EVENT MARKERS -----------------------------
+    def _append_gap_csv(self, gap_rec: dict) -> None:
+        if not self.active_meta_dir or not self.active_run_name:
+            return
+        try:
+            ce.ensure_dir(self.active_meta_dir)
+            gpath = os.path.join(self.active_meta_dir, f"{self.active_run_name}_gaps.csv")
+            exists = os.path.exists(gpath) and os.path.getsize(gpath) > 0
+            with open(gpath, "a", newline="", encoding="utf-8") as gf:
+                w = csv.writer(gf)
+                if not exists:
+                    w.writerow(["gap_start_epoch", "gap_end_epoch", "gap_duration_s", "reason"])
+                w.writerow([gap_rec["gap_start_epoch"], gap_rec["gap_end_epoch"], gap_rec["gap_duration_s"], gap_rec["reason"]])
+            self._log(f"Aviso de lacuna (gap): {gap_rec['gap_duration_s']:.2f}s registrado em gaps.csv")
+        except Exception:
+            pass
 
-    def mark_event(self) -> None:
+    def _append_env_csv(self, ts_epoch: float, env_data: dict[str, float]) -> None:
+        self._latest_env.update(env_data)
+        if not self.active_meta_dir or not self.active_run_name:
+            return
+        try:
+            ce.ensure_dir(self.active_meta_dir)
+            epath = os.path.join(self.active_meta_dir, f"{self.active_run_name}_env.csv")
+            exists = os.path.exists(epath) and os.path.getsize(epath) > 0
+            iso_ts = datetime.fromtimestamp(ts_epoch, tz=timezone.utc).isoformat()
+            with open(epath, "a", newline="", encoding="utf-8") as ef:
+                w = csv.writer(ef)
+                if not exists:
+                    w.writerow(["timestamp", "iso_utc", "temp_c", "rh_pct", "light_state", "par"])
+                w.writerow([
+                    f"{ts_epoch:.6f}", iso_ts,
+                    env_data.get("temp_c", ""), env_data.get("rh_pct", ""),
+                    env_data.get("light_state", ""), env_data.get("par", ""),
+                ])
+        except Exception:
+            pass
+
+    def mark_event(self, custom_label: str | None = None) -> None:
         if not self.is_capturing or not self.active_meta_dir or not self.active_run_name:
             return
-        label = (self.event_label_var.get() or "Event").strip()
+        label = (custom_label if custom_label is not None else (self.event_label_var.get() or "Event")).strip()
         ts_epoch = time.time()
         mono_t = time.perf_counter()
         elapsed_s = (ts_epoch - self.capture_start_wall) if self.capture_start_wall else 0.0
         iso_ts = datetime.fromtimestamp(ts_epoch, tz=timezone.utc).isoformat()
 
-        rec = {
-            "timestamp": round(ts_epoch, 6),
-            "iso_utc": iso_ts,
-            "elapsed_s": round(elapsed_s, 3),
-            "label": label,
-        }
-        self.active_events.append(rec)
+        self.active_events.append({"timestamp": round(ts_epoch, 6), "iso_utc": iso_ts, "elapsed_s": round(elapsed_s, 3), "label": label})
         with self._buffer_lock:
             self.event_marker_times.append(mono_t)
 
-        # Persist immediately to events CSV (kept outside raw/<Class>/ in LacevApp v4 mode)
         try:
-            ensure_dir(self.active_meta_dir)
+            ce.ensure_dir(self.active_meta_dir)
             ev_path = os.path.join(self.active_meta_dir, f"{self.active_run_name}_events.csv")
             exists = os.path.exists(ev_path) and os.path.getsize(ev_path) > 0
             with open(ev_path, "a", newline="", encoding="utf-8") as ef:
@@ -1471,58 +1171,183 @@ class LACEVAppCapUI:
         except Exception as e:
             self._log(f"Erro ao salvar evento: {e}")
 
+    def toggle_photoperiod_light(self) -> None:
+        if not self.is_capturing:
+            return
+        self.light_on_state = not self.light_on_state
+        label = "Light_On" if self.light_on_state else "Light_Off"
+        self.light_btn.config(text="Light: ON" if self.light_on_state else "Light: OFF")
+        self.mark_event(custom_label=label)
+        self._append_env_csv(time.time(), {"light_state": 1.0 if self.light_on_state else 0.0})
+
+    # ----------------------------- INPUT VALIDATION & PRE-FLIGHT -----------------------------
+
+    def _validate_source_and_channels(self):
+        source_mode = self.source_mode_var.get()
+        if source_mode == "UDP Stream (Wi-Fi)":
+            try:
+                udp_p = int(self.udp_port_var.get())
+                if not (1024 <= udp_p <= 65535):
+                    raise ValueError
+                port_or_udp = str(udp_p)
+            except Exception:
+                messagebox.showerror("Input Invalido", "Porta UDP deve ser um numero entre 1024 e 65535.")
+                return None
+            baud = ce.DEFAULT_BAUDRATE
+        else:
+            port_or_udp = self.port_cb.get().strip()
+            if not port_or_udp:
+                messagebox.showerror("Input Invalido", "Selecione uma porta serial ou SIMULATE.")
+                return None
+            try:
+                baud = int(self.baud_var.get())
+                if baud <= 0:
+                    raise ValueError
+            except Exception:
+                messagebox.showerror("Input Invalido", "Baudrate invalido.")
+                return None
+
+        ch_raw = self.channels_var.get().strip()
+        if ch_raw.lower() == "auto":
+            req_ch = None
+        else:
+            try:
+                req_ch = int(ch_raw)
+                if not (1 <= req_ch <= ce.MAX_CHANNELS):
+                    raise ValueError
+            except Exception:
+                messagebox.showerror("Input Invalido", f"Canais deve ser Auto ou entre 1 e {ce.MAX_CHANNELS}.")
+                return None
+        return source_mode, port_or_udp, baud, req_ch
+
+    def run_preflight_check(self, duration_s: float = 5.0) -> None:
+        """Runs a 5-second diagnostic without saving files to verify electrodes, Hz, and noise."""
+        if self.is_capturing or self.is_preflight:
+            return
+        sc = self._validate_source_and_channels()
+        if not sc:
+            return
+        source_mode, port_or_udp, baud, req_ch = sc
+        mains_hz = self._get_mains_hz()
+        ch_names_raw = self.channel_names_var.get()
+
+        def _worker():
+            self.is_preflight = True
+            self._set_buttons_state(True)
+            self.rate_estimator.reset()
+            self._latest_env.clear()
+            with self._buffer_lock:
+                self.plot_time_buf.clear()
+                self.sync_time_hist.clear()
+                for i in range(ce.MAX_CHANNELS):
+                    self.plot_buffers[i].clear()
+                for k in self.sync_r_hist:
+                    self.sync_r_hist[k].clear()
+                    self.sync_coh_hist[k].clear()
+
+            diag_q: queue.Queue = queue.Queue(maxsize=READ_QUEUE_MAXSIZE)
+            pf_stop = threading.Event()
+            self.serial_stop = pf_stop
+            detected_n = [req_ch or ce.DEFAULT_CHANNELS]
+
+            def _on_ch_det(n_det: int):
+                detected_n[0] = n_det
+                self.active_channels = n_det
+                self.ui_queue.put(("channels_update", (n_det, self._parse_channel_names(ch_names_raw, n_det))))
+
+            if req_ch is not None:
+                _on_ch_det(req_ch)
+
+            sr = ce.StreamReader(
+                source_mode=source_mode, port_or_udp=port_or_udp, baudrate=baud,
+                num_channels=req_ch, out_queues=[diag_q], stop_event=pf_stop,
+                rate_estimator=self.rate_estimator, status_cb=self._set_status,
+                channels_detected_cb=_on_ch_det,
+            )
+            sr.start()
+            self._set_status(f"Pre-Flight Check em andamento ({duration_s:.0f}s)...")
+
+            collected: list[list[float]] = []
+            t0 = time.time()
+            while (time.time() - t0) < duration_s and not self.stop_event.is_set():
+                pct = min(100.0, ((time.time() - t0) / duration_s) * 100.0)
+                self._set_progress(pct, f"Pre-Flight: {pct:.0f}%")
+                batch = []
+                try:
+                    batch.append(diag_q.get(timeout=0.05))
+                    for _ in range(256):
+                        batch.append(diag_q.get_nowait())
+                except queue.Empty:
+                    pass
+                if batch:
+                    n_ch = detected_n[0]
+                    with self._buffer_lock:
+                        for _ts, mono_t, vals in batch:
+                            collected.append(vals)
+                            self.plot_time_buf.append(mono_t)
+                            for i in range(min(n_ch, len(vals))):
+                                self.plot_buffers[i].append(vals[i])
+
+            pf_stop.set()
+            sr.join(timeout=2.5)
+
+            n_ch = detected_n[0]
+            ch_names = self._parse_channel_names(ch_names_raw, n_ch)
+            st = self.rate_estimator.get_stats()
+            if collected:
+                mat = np.array([row[:n_ch] + [np.nan] * max(0, n_ch - len(row)) for row in collected], dtype=np.float64)
+                samples_by_ch = [mat[:, i] for i in range(n_ch)]
+            else:
+                samples_by_ch = [np.empty(0, dtype=np.float64) for _ in range(n_ch)]
+
+            report = ce.evaluate_preflight_signal(samples_by_ch, ch_names, st["hz"], mains_hz)
+            self.is_preflight = False
+            self._set_progress(0.0, "--:--")
+            self._set_buttons_state(False)
+            self._set_status(f"Pre-Flight concluido: {report['overall']} (fs={report['detected_hz']:.2f} Hz)")
+            if not self.stop_event.is_set():
+                self.ui_queue.put(("preflight_report", report))
+
+        self.stop_event.clear()
+        threading.Thread(target=_worker, daemon=True).start()
+
     # ----------------------------- CAPTURE CONTROL -----------------------------
 
-    def _validate_inputs(self):
+    def _validate_capture_inputs(self):
+        sc = self._validate_source_and_channels()
+        if not sc:
+            return None
+        source_mode, port_or_udp, baud, req_ch = sc
         try:
             dur = float(self.duration_var.get())
             if dur <= 0:
                 raise ValueError
         except Exception:
-            messagebox.showerror("Input Invalido", "Tempo de captura (min) deve ser um numero positivo.")
+            messagebox.showerror("Input Invalido", "Tempo de captura (min) deve ser positivo.")
             return None
         try:
             rep = int(self.repeats_var.get())
             if rep <= 0:
                 raise ValueError
         except Exception:
-            messagebox.showerror("Input Invalido", "Numero de repeticoes deve ser um inteiro positivo.")
+            messagebox.showerror("Input Invalido", "Numero de repeticoes deve ser inteiro positivo.")
             return None
-        try:
-            baud = int(self.baud_var.get())
-            if baud <= 0:
-                raise ValueError
-        except Exception:
-            messagebox.showerror("Input Invalido", "Baudrate invalido.")
-            return None
-        try:
-            n_ch = int(self.channels_var.get())
-            if not (1 <= n_ch <= MAX_CHANNELS):
-                raise ValueError
-        except Exception:
-            messagebox.showerror("Input Invalido", f"Numero de canais deve estar entre 1 e {MAX_CHANNELS}.")
-            return None
-        port = self.port_cb.get().strip()
-        if not port:
-            messagebox.showerror("Input Invalido", "Selecione uma porta serial ou SIMULATE.")
-            return None
-        return dur, rep, port, baud, n_ch
+        rot_str = self.rotate_var.get().strip()
+        rotate_min = None if rot_str.lower() == "off" else float(rot_str)
+        return source_mode, port_or_udp, baud, req_ch, dur, rep, rotate_min
 
     def start_capture(self) -> None:
-        if self.is_capturing:
+        if self.is_capturing or self.is_preflight:
             return
-        validated = self._validate_inputs()
+        validated = self._validate_capture_inputs()
         if not validated:
             return
-        dur_min, repeats, port, baud, n_ch = validated
-        meas_name = sanitize_filename(self.measure_name_var.get(), "measurement")
+        source_mode, port_or_udp, baud, req_ch, dur_min, repeats, rotate_min = validated
+        meas_name = ce.sanitize_filename(self.measure_name_var.get(), "measurement")
         base_dir = self.dir_var.get() or os.getcwd()
-        ch_names = self._get_channel_names_list(n_ch)
         lacev_v4_mode = bool(self.lacev_v4_mode_var.get())
         mains_hz = self._get_mains_hz()
-
-        self.active_channels = n_ch
-        self._rebuild_channel_toggles(n_ch, ch_names)
+        ch_names_raw = self.channel_names_var.get()
 
         def run_all():
             try:
@@ -1536,20 +1361,25 @@ class LACEVAppCapUI:
                     else:
                         run_dir = os.path.join(base_dir, run_name)
                         meta_dir = run_dir
-                    ensure_dir(run_dir)
-                    ensure_dir(meta_dir)
+                    ce.ensure_dir(run_dir)
+                    ce.ensure_dir(meta_dir)
 
                     self.active_run_dir = run_dir
                     self.active_meta_dir = meta_dir
                     self.active_run_name = run_name
                     self.active_events = []
+                    self._latest_env.clear()
                     self.rate_estimator.reset()
 
                     with self._buffer_lock:
                         self.plot_time_buf.clear()
                         self.event_marker_times.clear()
-                        for i in range(MAX_CHANNELS):
+                        self.sync_time_hist.clear()
+                        for i in range(ce.MAX_CHANNELS):
                             self.plot_buffers[i].clear()
+                        for k in self.sync_r_hist:
+                            self.sync_r_hist[k].clear()
+                            self.sync_coh_hist[k].clear()
 
                     self._set_status(f"Iniciando repeticao {r + 1}/{repeats}: {run_name}")
 
@@ -1557,17 +1387,52 @@ class LACEVAppCapUI:
                     plot_queue: queue.Queue = queue.Queue(maxsize=READ_QUEUE_MAXSIZE)
                     serial_stop = threading.Event()
                     writer_stop = threading.Event()
+                    ch_ready_event = threading.Event()
+                    resolved_ch = [req_ch]
 
-                    sr = SerialReader(
-                        port=port,
+                    def _on_ch_detected(n_det: int):
+                        resolved_ch[0] = n_det
+                        self.active_channels = n_det
+                        ch_ready_event.set()
+                        names_now = self._parse_channel_names(ch_names_raw, n_det)
+                        self.ui_queue.put(("channels_update", (n_det, names_now)))
+                        self._log(f"Canais detectados automaticamente: {n_det} ({', '.join(names_now)})")
+
+                    sr = ce.StreamReader(
+                        source_mode=source_mode,
+                        port_or_udp=port_or_udp,
                         baudrate=baud,
-                        num_channels=n_ch,
+                        num_channels=req_ch,
                         out_queues=[write_queue, plot_queue],
                         stop_event=serial_stop,
                         rate_estimator=self.rate_estimator,
                         status_cb=self._set_status,
+                        gap_cb=self._append_gap_csv,
+                        env_cb=self._append_env_csv,
+                        channels_detected_cb=_on_ch_detected,
                     )
-                    cw = ChunkWriter(
+                    self.serial_thread = sr
+                    self.serial_stop = serial_stop
+                    self.writer_stop = writer_stop
+                    self.is_capturing = True
+                    self._set_buttons_state(True)
+                    sr.start()
+
+                    # If Auto channel detection is enabled, wait briefly for first valid packet before creating channel CSVs
+                    if req_ch is None:
+                        self._set_status("Aguardando primeiro pacote para detectar numero de canais...")
+                        wait_t0 = time.time()
+                        while not ch_ready_event.is_set() and not self.stop_event.is_set() and (time.time() - wait_t0) < 10.0:
+                            time.sleep(0.05)
+                        if resolved_ch[0] is None:
+                            resolved_ch[0] = ce.DEFAULT_CHANNELS
+                            self._log(f"Timeout na auto-deteccao de canais; usando padrao {ce.DEFAULT_CHANNELS} canais.")
+                    n_ch = resolved_ch[0]
+                    self.active_channels = n_ch
+                    ch_names = self._parse_channel_names(ch_names_raw, n_ch)
+                    self.ui_queue.put(("channels_update", (n_ch, ch_names)))
+
+                    cw = ce.ChunkWriter(
                         run_dir=run_dir,
                         measurement_name=meas_name,
                         run_name=run_name,
@@ -1576,29 +1441,20 @@ class LACEVAppCapUI:
                         stop_event=writer_stop,
                         rate_estimator=self.rate_estimator,
                         lacev_v4_layout=lacev_v4_mode,
+                        rotate_minutes=rotate_min,
                         status_cb=self._set_status,
                     )
-
-                    self.serial_thread = sr
                     self.writer_thread = cw
-                    self.serial_stop = serial_stop
-                    self.writer_stop = writer_stop
-
-                    sr.start()
                     cw.start()
 
-                    self.is_capturing = True
                     run_start_wall = time.time()
                     self.capture_start_wall = run_start_wall
                     self.capture_end_wall = run_start_wall + dur_min * 60.0
-                    self._set_buttons_state(True)
 
-                    # High-throughput batch queue drainer (handles 250-1000 Hz without plot lag)
                     while time.time() < self.capture_end_wall and not self.stop_event.is_set():
                         batch = []
                         try:
-                            first = plot_queue.get(timeout=0.05)
-                            batch.append(first)
+                            batch.append(plot_queue.get(timeout=0.05))
                             for _ in range(512):
                                 batch.append(plot_queue.get_nowait())
                         except queue.Empty:
@@ -1611,15 +1467,14 @@ class LACEVAppCapUI:
                                 for _ts, mono_t, vals in batch:
                                     self.plot_time_buf.append(mono_t)
                                     for i in range(n_ch):
-                                        self.plot_buffers[i].append(vals[i])
+                                        v = vals[i] if i < len(vals) else float("nan")
+                                        self.plot_buffers[i].append(v)
 
-                    # Graceful shutdown of reader -> writer flush
                     serial_stop.set()
                     sr.join(timeout=3.0)
                     writer_stop.set()
                     cw.join(timeout=8.0)
 
-                    # Save run metadata JSON (detected Hz, aliasing audit, packet stats, events)
                     run_end_wall = time.time()
                     rstats = self.rate_estimator.get_stats()
                     det_hz = rstats["hz_median_session"] or rstats["hz"]
@@ -1628,19 +1483,26 @@ class LACEVAppCapUI:
                         "measurement_name": meas_name,
                         "repetition": r + 1,
                         "total_repetitions": repeats,
+                        "source_mode": source_mode,
                         "start_epoch": round(run_start_wall, 6),
                         "end_epoch": round(run_end_wall, 6),
                         "start_iso_utc": datetime.fromtimestamp(run_start_wall, tz=timezone.utc).isoformat(),
                         "end_iso_utc": datetime.fromtimestamp(run_end_wall, tz=timezone.utc).isoformat(),
                         "duration_s": round(run_end_wall - run_start_wall, 3),
-                        "baudrate": baud,
+                        "baudrate": baud if source_mode == "Serial (USB)" else None,
+                        "udp_port": int(port_or_udp) if source_mode == "UDP Stream (Wi-Fi)" else None,
                         "channels": ch_names,
+                        "channel_auto_detected": req_ch is None,
                         "detected_fs_hz": round(det_hz, 4),
                         "jitter_ms": round(rstats["jitter_ms"], 4),
                         "mains_hz": mains_hz,
-                        "computed_mains_alias_hz": round(compute_mains_alias_hz(det_hz, mains_hz), 4) if det_hz > 0 else None,
+                        "computed_mains_alias_hz": round(ce.compute_mains_alias_hz(det_hz, mains_hz), 4) if det_hz > 0 else None,
                         "total_packets": rstats["total_packets"],
                         "invalid_packets": rstats["bad_packets"],
+                        "total_gaps": rstats["total_gaps"],
+                        "total_gap_duration_s": rstats["total_gap_s"],
+                        "rotation_minutes": rotate_min,
+                        "rotation_parts_created": cw.part_index,
                         "total_csv_rows_written": cw.total_written,
                         "lacev_v4_layout": lacev_v4_mode,
                         "events_count": len(self.active_events),
@@ -1653,7 +1515,7 @@ class LACEVAppCapUI:
                         logger.warning("Could not write metadata JSON: %s", me)
 
                     self._set_status(
-                        f"Repeticao {r + 1}/{repeats} concluida | fs detectado: {det_hz:.2f} Hz | linhas: {cw.total_written}"
+                        f"Repeticao {r + 1}/{repeats} concluida | fs: {det_hz:.2f} Hz | gaps: {rstats['total_gaps']} | linhas: {cw.total_written}"
                     )
                     if not self.stop_event.is_set() and r + 1 < repeats:
                         time.sleep(0.5)
@@ -1666,18 +1528,15 @@ class LACEVAppCapUI:
                 self.capture_end_wall = None
                 self._set_progress(0.0, "--:--")
                 self._set_buttons_state(False)
-                if self.stop_event.is_set():
-                    self._set_status("Captura interrompida pelo usuario.")
-                else:
-                    self._set_status("Todas as capturas concluidas.")
+                self._set_status("Captura interrompida pelo usuario." if self.stop_event.is_set() else "Todas as capturas concluidas.")
 
         self.stop_event.clear()
         threading.Thread(target=run_all, daemon=True).start()
 
     def stop_capture(self) -> None:
-        if not self.is_capturing:
+        if not self.is_capturing and not self.is_preflight:
             return
-        self._set_status("Interrompendo captura e salvando buffer...")
+        self._set_status("Interrompendo e salvando buffer...")
         self.stop_event.set()
         try:
             if self.serial_stop:
@@ -1713,11 +1572,7 @@ class LACEVAppCapUI:
             pass
 
 
-# ----------------------------- MAIN -----------------------------
-
 def main() -> None:
-    if serial is None:
-        print("Warning: pyserial not found. Use 'SIMULATE' port for testing.")
     root = tk.Tk(className="LacevAppCap")
     app = LACEVAppCapUI(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)

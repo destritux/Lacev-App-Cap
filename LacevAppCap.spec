@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['PIL._tkinter_finder']
+hiddenimports = ['PIL._tkinter_finder', 'capture_engine']
 
 for asset in ('lacev-App.png', 'lacev-App.ico'):
     if Path(asset).exists():
