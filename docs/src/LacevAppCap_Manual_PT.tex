@@ -1,0 +1,557 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[scaled=0.95]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+
+\usepackage[top=2.2cm, bottom=2.2cm, left=2.0cm, right=2.0cm, headheight=24pt]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\tcbuselibrary{skins,breakable}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage[colorlinks=true,linkcolor=LacevBlue,urlcolor=LacevBlue,citecolor=LacevBlue]{hyperref}
+
+% --- Rotulos em Portugues ---
+\renewcommand{\contentsname}{Sumário}
+\renewcommand{\figurename}{Figura}
+\renewcommand{\tablename}{Tabela}
+
+% --- Paleta LACEV ---
+\definecolor{LacevDark}{HTML}{0F172A}
+\definecolor{LacevSlate}{HTML}{1E293B}
+\definecolor{LacevEmerald}{HTML}{059669}
+\definecolor{LacevMint}{HTML}{6EE7B7}
+\definecolor{LacevEmeraldLight}{HTML}{ECFDF5}
+\definecolor{LacevBlue}{HTML}{0369A1}
+\definecolor{LacevBlueLight}{HTML}{F0F9FF}
+\definecolor{LacevAmber}{HTML}{B45309}
+\definecolor{LacevAmberLight}{HTML}{FFFBEB}
+\definecolor{LacevRed}{HTML}{B91C1C}
+\definecolor{LacevRedLight}{HTML}{FEF2F2}
+\definecolor{LacevGray}{HTML}{475569}
+\definecolor{LacevBorder}{HTML}{CBD5E1}
+\definecolor{CodeBg}{HTML}{F1F5F9}
+
+% --- Cabecalhos e Rodapes ---
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textcolor{LacevGray}{Lacev-App-Cap v2.2 --- Manual do Usuário}}
+\fancyhead[R]{\small\textcolor{LacevGray}{LACEV / PPGFV / UFPel}}
+\fancyfoot[L]{\small\textcolor{LacevGray}{Plant Electrome Capture}}
+\fancyfoot[R]{\small\textcolor{LacevGray}{Página \thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{LacevBorder}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{LacevBorder}\leaders\hrule height \footrulewidth\hfill}}
+
+% --- Estilo das Secoes ---
+\titleformat{\section}
+  {\Large\bfseries\color{LacevDark}}
+  {\colorbox{LacevEmerald}{\textcolor{white}{\ \thesection\ }}\quad}
+  {0pt}
+  {}
+  [\vspace{3pt}\color{LacevEmerald}\titlerule]
+
+\titleformat{\subsection}
+  {\large\bfseries\color{LacevSlate}}
+  {\textcolor{LacevEmerald}{\thesubsection}\quad}
+  {0pt}
+  {}
+
+\titleformat{\subsubsection}
+  {\normalsize\bfseries\color{LacevBlue}}
+  {\thesubsubsection\quad}
+  {0pt}
+  {}
+
+% --- Caixas de Destaque ---
+\newtcolorbox{tipbox}[1][DICA PRÁTICA]{
+  enhanced, breakable,
+  colback=LacevEmeraldLight, colframe=LacevEmerald,
+  boxrule=0.8pt, leftrule=3.5pt, arc=3pt,
+  fonttitle=\bfseries\small\color{LacevEmerald},
+  title={#1}, attach title to upper={\par\vspace{2pt}},
+  left=10pt, right=10pt, top=8pt, bottom=8pt
+}
+
+\newtcolorbox{infobox}[1][EM LINGUAGEM SIMPLES]{
+  enhanced, breakable,
+  colback=LacevBlueLight, colframe=LacevBlue,
+  boxrule=0.8pt, leftrule=3.5pt, arc=3pt,
+  fonttitle=\bfseries\small\color{LacevBlue},
+  title={#1}, attach title to upper={\par\vspace{2pt}},
+  left=10pt, right=10pt, top=8pt, bottom=8pt
+}
+
+\newtcolorbox{warnbox}[1][ATENÇÃO]{
+  enhanced, breakable,
+  colback=LacevAmberLight, colframe=LacevAmber,
+  boxrule=0.8pt, leftrule=3.5pt, arc=3pt,
+  fonttitle=\bfseries\small\color{LacevAmber},
+  title={#1}, attach title to upper={\par\vspace{2pt}},
+  left=10pt, right=10pt, top=8pt, bottom=8pt
+}
+
+\newtcolorbox{dangerbox}[1][AVISO IMPORTANTE]{
+  enhanced, breakable,
+  colback=LacevRedLight, colframe=LacevRed,
+  boxrule=0.8pt, leftrule=3.5pt, arc=3pt,
+  fonttitle=\bfseries\small\color{LacevRed},
+  title={#1}, attach title to upper={\par\vspace{2pt}},
+  left=10pt, right=10pt, top=8pt, bottom=8pt
+}
+
+\newtcolorbox{codebox}{
+  enhanced, breakable,
+  colback=CodeBg, colframe=LacevBorder,
+  boxrule=0.6pt, arc=3pt,
+  left=10pt, right=10pt, top=6pt, bottom=6pt,
+  fontupper=\ttfamily\small
+}
+
+% --- Moldura de Capturas de Tela ---
+\newcommand{\screenimg}[2][0.96\textwidth]{%
+  \fcolorbox{LacevBorder}{LacevDark}{\includegraphics[width=#1]{#2}}%
+}
+
+\captionsetup{
+  font={small,color=LacevGray},
+  labelfont={bf,color=LacevDark},
+  justification=centering
+}
+
+\setlist[itemize]{leftmargin=1.5em, itemsep=3pt}
+\setlist[enumerate]{leftmargin=1.8em, itemsep=4pt}
+
+% ==============================================================================
+\begin{document}
+
+% --- CAPA ---
+\begin{titlepage}
+\thispagestyle{empty}
+\pagecolor{LacevDark}
+\color{white}
+
+\vspace*{1.0cm}
+\begin{center}
+  \fcolorbox{LacevEmerald}{white}{%
+    \includegraphics[height=3.4cm]{../../lacev-App.png}%
+  }
+\end{center}
+
+\vspace{1.2cm}
+\begin{center}
+  {\fontsize{32}{38}\selectfont\bfseries Lacev-App-Cap}\\[0.4cm]
+  {\Large\textcolor{LacevEmerald}{Plant Electrome Capture}}\\[0.3cm]
+  {\large Manual de Utilização Passo a Passo (Versão em Português)}
+\end{center}
+
+\vspace{1.0cm}
+\begin{center}
+  \textcolor{LacevEmerald}{\rule{0.7\textwidth}{1.5pt}}
+\end{center}
+
+\vspace{0.8cm}
+\begin{center}
+  \begin{minipage}{0.86\textwidth}
+    \centering\normalsize
+    Guia prático e ilustrado para instalar o Lacev-App-Cap e os drivers do ESP32, testar o contato dos eletrodos (\textit{Pre-Flight Check}), gravar sinais bioelétricos multicanal via USB ou Wi-Fi UDP, acompanhar gráficos em tempo real (Waveform, Live PSD P2--P5 e Sincronia C1--Ck), marcar eventos experimentais e exportar dados diretamente compatíveis com o LacevApp v4.
+  \end{minipage}
+\end{center}
+
+\vfill
+
+\begin{tcolorbox}[
+  colback=LacevSlate, colframe=LacevEmerald,
+  boxrule=0.8pt, arc=4pt, left=14pt, right=14pt, top=10pt, bottom=10pt
+]
+\hypersetup{urlcolor=LacevMint}
+\color{white}\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\textbf{Versão do Software:} & Lacev-App-Cap v2.2 (Protocolo Espectral LACEV v1.0) \\
+\textbf{Instituição:} & Laboratório de Cognição e Eletrofisiologia Vegetal (LACEV) \\
+\textbf{Vínculo Acadêmico:} & Programa de Pós-Graduação em Fisiologia Vegetal (PPGFV / UFPel) \\
+\textbf{Repositório Oficial:} & \url{https://github.com/destritux/Lacev-App-Cap} \\
+\textbf{Software de Análise:} & \url{https://github.com/destritux/LacevApp} \\
+\end{tabularx}
+\end{tcolorbox}
+
+\vspace{0.6cm}
+\end{titlepage}
+\hypersetup{urlcolor=LacevBlue}
+\nopagecolor
+\color{black}
+
+% --- SUMARIO ---
+\tableofcontents
+\clearpage
+
+% ==============================================================================
+\section{Apresentação: O que é o Lacev-App-Cap?}
+
+O \textbf{Lacev-App-Cap} é o aplicativo de \textbf{aquisição de dados em tempo real} desenvolvido pelo Laboratório de Cognição e Eletrofisiologia Vegetal (LACEV / PPGFV / UFPel). Ele funciona como a ``ponte'' entre a placa de leitura ligada à planta (como ESP32, Arduino ou OpenBCI) e os arquivos de análise usados posteriormente no \textbf{LacevApp v4}.
+
+\begin{infobox}[EM LINGUAGEM SIMPLES: O QUE O PROGRAMA FAZ?]
+Enquanto o \textbf{LacevApp v4} analisa dados já gravados, o \textbf{Lacev-App-Cap} é o programa que \textbf{faz a gravação ao vivo}. Com ele, você consegue:
+\begin{enumerate}
+  \item \textbf{Receber o sinal da planta} pelo cabo USB (Serial) ou sem fio pela rede Wi-Fi (UDP), em até 8 canais simultâneos (ex.: caule + folhas).
+  \item \textbf{Testar os eletrodos antes de gravar:} um teste rápido de 5 segundos (\textit{Pre-Flight Check}) avisa se algum eletrodo está solto, com excesso de ruído da tomada ou com taxa de amostragem problemática.
+  \item \textbf{Ver o sinal ao vivo na tela} em três modos: ondas elétricas (\textit{Waveform}), espectro de frequências (\textit{Live PSD P2--P5}) e sincronia entre órgãos da planta (\textit{Live Synchrony}).
+  \item \textbf{Marcar momentos importantes do experimento:} com um clique você registra exatamente o segundo em que regou a planta, ligou/desligou a luz ou aplicou um estímulo.
+  \item \textbf{Gravar com segurança por vários dias:} salva continuamente no disco, divide arquivos longos em partes automáticas e registra qualquer falha de comunicação.
+\end{enumerate}
+\end{infobox}
+
+Você \textbf{não precisa saber programar} para instalar ou operar o Lacev-App-Cap. E se quiser treinar antes de conectar qualquer placa ou planta, o programa inclui um modo \textbf{\texttt{SIMULATE}} que gera sinais realistas para teste.
+
+\subsection{Visão Geral do Fluxo de Trabalho (5 Passos)}
+
+\begin{enumerate}
+  \item \textbf{Conectar a placa} (ESP32/Arduino via cabo USB de dados, ou configurar Wi-Fi UDP).
+  \item \textbf{Escolher um Preset ou ajustar as configurações} no painel \textbf{1. Acquisition Settings} (porta, nome da análise, tempo e pasta de destino).
+  \item \textbf{Executar o teste Pre-Flight (5s)} para confirmar que todos os eletrodos estão estáveis.
+  \item \textbf{Iniciar a gravação} clicando em \textbf{Start Capture}, acompanhar os gráficos em tempo real e registrar eventos com \textbf{Mark} ou \textbf{Light: ON/OFF}.
+  \item \textbf{Abrir os arquivos gerados} diretamente no \textbf{LacevApp v4} (quando a opção \textit{Formato LacevApp v4} estiver marcada, a estrutura de pastas já sai pronta!).
+\end{enumerate}
+
+% ==============================================================================
+\section{Instalação do Programa e dos Drivers do ESP32}
+
+\subsection{Instalação no Windows (Instalador Único --- Recomendado)}
+
+No Windows 10 e Windows 11, o instalador oficial instala tanto o programa quanto os drivers USB-Serial mais usados em placas ESP32 e Arduino (\textbf{CP210x} e \textbf{CH340/CH341}), sem necessidade de Python:
+
+\begin{enumerate}
+  \item Acesse a página oficial de lançamentos no navegador:\\
+        \url{https://github.com/destritux/Lacev-App-Cap/releases/latest}
+  \item Role até a seção \textbf{Assets} e baixe o arquivo \textbf{\texttt{LacevAppCap-Setup-x64.exe}}.
+  \item Abra a pasta \textit{Downloads} e dê um duplo clique em \texttt{LacevAppCap-Setup-x64.exe}.
+  \item Se surgir a tela azul do \textbf{Windows SmartScreen} (\textit{``O Windows protegeu o computador''}), clique em \textbf{Mais informações} e depois em \textbf{Executar assim mesmo}.
+  \item Quando o Windows pedir permissão de Administrador (\textbf{Controle de Conta de Usuário / UAC}), clique em \textbf{Sim} (isso é necessário para instalar os drivers USB do ESP32).
+  \item Escolha o idioma \textbf{Português (Brasil)} e clique em \textbf{Avançar}.
+  \item Na tela de tarefas adicionais, \textbf{mantenha marcadas as duas opções de driver}:
+        \begin{itemize}
+          \item \texttt{[x] Instalar driver USB ESP32 - Silicon Labs CP210x (CP2102 / CP2104)}
+          \item \texttt{[x] Instalar driver USB ESP32 - WCH CH340 / CH341}
+        \end{itemize}
+  \item Clique em \textbf{Instalar} e, ao final, em \textbf{Concluir}. O atalho \textbf{Lacev-App-Cap} aparecerá na Área de Trabalho e no Menu Iniciar.
+\end{enumerate}
+
+\begin{tipbox}[VERSÃO PORTÁTIL NO WINDOWS (SEM INSTALADOR)]
+Se você não puder ou não quiser instalar o programa no sistema, baixe o arquivo \texttt{LacevAppCap-Windows-x64.zip} na página de Releases, clique com o botão direito e selecione \textbf{Extrair Tudo...}. Dentro da pasta extraída, execute \path{drivers\install_drivers_windows.bat} como Administrador (uma única vez) e depois abra \texttt{LacevAppCap.exe}.
+\end{tipbox}
+
+\subsection{Instalação no Linux}
+
+No Linux, os drivers \texttt{cp210x} e \texttt{ch341} já vêm integrados ao sistema operacional.
+\begin{enumerate}
+  \item Baixe \textbf{\texttt{LacevAppCap-Linux-x64.tar.gz}} em:\\
+        \url{https://github.com/destritux/Lacev-App-Cap/releases/latest}
+  \item Para permitir que seu usuário leia portas USB seriais (\texttt{/dev/ttyUSB0}, \texttt{/dev/ttyACM0}), execute este comando uma única vez no terminal e depois faça logout e login:
+\end{enumerate}
+
+\begin{codebox}
+sudo usermod -aG dialout \$USER
+\end{codebox}
+
+\begin{enumerate}[resume]
+  \item Extraia o pacote e execute o aplicativo:
+\end{enumerate}
+
+\begin{codebox}
+tar -xzf LacevAppCap-Linux-x64.tar.gz\\
+./LacevAppCap/LacevAppCap
+\end{codebox}
+
+% ==============================================================================
+\section{Conhecendo a Interface do Lacev-App-Cap}
+
+A janela principal é organizada em quatro blocos horizontais claros. A Figura~\ref{fig:cap_overview} apresenta a tela inicial com cada área numerada de \textbf{1} a \textbf{4}.
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.97\textwidth]{../screenshots/01_cap_overview_annotated.png}
+  \caption{Visão geral da interface do Lacev-App-Cap v2.2 com os quatro blocos principais: (1) Cabeçalho e Telemetria ao Vivo, (2) Configurações e Controles (\textit{1. Acquisition Settings}), (3) Monitor em Tempo Real (\textit{2. Real-Time Monitor}) e (4) Status, Contagem Regressiva e Log (\textit{3. Status \& Log}).}
+  \label{fig:cap_overview}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Cabeçalho e Telemetria ao Vivo:} exibe o logotipo, a taxa de amostragem real detectada (\texttt{Sensor Hz}), o auditor automático de aliasing da rede elétrica (\texttt{Aliasing}) e contadores em tempo real de pacotes recebidos, pacotes inválidos, instabilidade temporal (\textit{Jitter}), falhas (\textit{Gaps}), número de canais e temperatura/umidade (quando enviados pelo sensor).
+  \item \textbf{Painel 1. Acquisition Settings:} concentra perfis salvos (\textit{Presets}), escolha entre USB e Wi-Fi UDP, configuração da gravação, botões \textbf{Pre-Flight (5s)}, \textbf{Start Capture}, \textbf{Stop Capture}, marcadores de evento, controle de fotoperíodo e integração direta com o LacevApp v4.
+  \item \textbf{Painel 2. Real-Time Monitor:} exibe o gráfico ao vivo nos modos \textbf{Waveform}, \textbf{Live PSD (P2-P5)} ou \textbf{Live Synchrony (C1 vs Ch)}, junto com a janela de exibição em segundos, caixas para ligar/desligar cada canal e o resumo de qualidade/sincronia.
+  \item \textbf{Painel 3. Status \& Log:} mostra a barra de progresso, o cronômetro regressivo (\texttt{Restante: MM:SS}) e o registro cronológico de cada conexão, salvamento de blocos, eventos marcados e eventuais lacunas de dados.
+\end{enumerate}
+
+\subsection{Entendendo os Indicadores do Cabeçalho (Hz e Aliasing)}
+
+Assim que o sinal começa a chegar (seja durante o \textit{Pre-Flight} ou durante a captura), o cabeçalho ganha cores de diagnóstico automático (Figura~\ref{fig:cap_header}).
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.97\textwidth]{../screenshots/02_cap_header_live.png}
+  \caption{Detalhe do cabeçalho durante uma captura simulada a 62,5 Hz: indicador verde de taxa detectada (\textit{Sensor Hz}), alerta vermelho de aliasing da rede 60 Hz rebatido em 2,58 Hz (dentro de P1--P5) e telemetria completa na linha inferior.}
+  \label{fig:cap_header}
+\end{figure}
+
+\begin{infobox}[O QUE SIGNIFICA O ALERTA DE ALIASING (50/60 Hz)?]
+A rede elétrica da tomada vibra em 60 Hz (Brasil/Américas) ou 50 Hz (Europa). Se o sensor coletar amostras em uma frequência próxima de 60 Hz (como 62,5 Hz no exemplo da Figura~\ref{fig:cap_header}), um fenômeno chamado \textbf{aliasing} faz o ruído da tomada ``aparecer disfarçado'' em uma frequência baixa ($|60 - 62{,}5| = 2{,}5\text{ Hz}$), contaminando as bandas biológicas das plantas (P1--P5, até 3,5 Hz).
+
+O auditor do Lacev-App-Cap calcula isso automaticamente e sinaliza por cor:
+\begin{itemize}
+  \item \textbf{Verde (\texttt{Espectro P0-P5 Limpo}):} o rebatimento está acima de 5,5 Hz --- sinal seguro para análise espectral.
+  \item \textbf{Amarelo (\texttt{>3.5 Hz OK}):} o rebatimento está entre 3,5 e 5,5 Hz --- aceitável, mas próximo da margem superior de P5.
+  \item \textbf{Vermelho (\texttt{ALERTA}):} a frequência de amostragem está muito baixa ($< 10\text{ Hz}$) ou o aliasing caiu dentro de P1--P5 ($\le 3{,}5\text{ Hz}$). Se possível, ajuste a taxa do firmware do ESP32 (ex.: para 100 Hz, 125 Hz ou 250 Hz, ou um valor cuja dobra fique acima de 5,5 Hz) ou use gaiola de Faraday/aterramento adequado.
+\end{itemize}
+\end{infobox}
+
+% ==============================================================================
+\section{Guia Passo a Passo de Utilização}
+
+\subsection{Etapa 1: Escolher um Preset e Configurar a Aquisição (1. Acquisition Settings)}
+
+A Figura~\ref{fig:cap_settings} detalha todos os controles do painel \textbf{1. Acquisition Settings} no modo \textbf{Serial (USB)}.
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.97\textwidth]{../screenshots/03_cap_settings_serial.png}
+  \caption{Painel \textit{1. Acquisition Settings} configurado via cabo USB (ou modo \texttt{SIMULATE}) utilizando o perfil pronto \textit{Soja Faraday 4ch (Caule + 3 Folhas)}.}
+  \label{fig:cap_settings}
+\end{figure}
+
+Para facilitar o dia a dia no laboratório, você pode começar selecionando um perfil pronto na lista \textbf{Preset}:
+\begin{itemize}
+  \item \texttt{Default (Serial 4ch 115200)} --- configuração genérica de 1 hora com auto-detecção de canais.
+  \item \texttt{Soja Faraday 4ch (Caule + 3 Folhas)} --- 24 h (1440 min), rotação a cada 6 h (360 min), layout LacevApp v4 ativado.
+  \item \texttt{Campo ESP32 Wi-Fi UDP (4ch)} --- aquisição sem fio pela porta UDP 5005 com rotação a cada 60 min.
+  \item \texttt{Tomate / Fruto OpenBCI (4ch 250Hz)} --- 2 horas (120 min), 4 canais, layout LacevApp v4 ativado.
+  \item \texttt{Cana / Arroz 2ch (Caule + Folha)} --- 24 h, 2 canais (\texttt{C1\_Caule,C2\_Folha}), rotação a cada 6 h.
+\end{itemize}
+
+Se desejar guardar sua própria combinação de campos para usar no futuro, basta clicar em \textbf{Save}, digitar um nome e confirmar. Para excluir um perfil personalizado, selecione-o e clique em \textbf{Del} (perfis internos de fábrica não podem ser apagados).
+
+A Tabela~\ref{tab:cap_settings} explica cada campo do painel:
+
+\begin{longtable}{@{}p{3.9cm} p{3.2cm} p{8.7cm}@{}}
+\caption{Guia completo dos campos do painel \textit{1. Acquisition Settings}.}\label{tab:cap_settings}\\
+\toprule
+\textbf{Campo na Tela} & \textbf{Exemplo} & \textbf{Para que serve e como preencher} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Campo na Tela} & \textbf{Exemplo} & \textbf{Para que serve e como preencher} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\textbf{Source} & \texttt{Serial (USB)} & Escolha \textbf{Serial (USB)} para cabo USB conectado ao PC ou \textbf{UDP Stream (Wi-Fi)} para ESP32 enviando dados pela rede Wi-Fi. \\
+\midrule
+\textbf{Port / Refresh / Driver ESP32} & \texttt{COM3} ou \texttt{SIMULATE} & Selecione a porta USB da placa (clique em \textbf{Refresh} se acabou de plugar o cabo). Use \textbf{SIMULATE} para treinar sem placa. O botão \textbf{Driver ESP32} ajuda a reinstalar os drivers USB no Windows. \\
+\midrule
+\textbf{Baudrate} & \texttt{115200} & Velocidade de comunicação serial da placa (precisa coincidir com o firmware do ESP32/Arduino; o padrão LACEV é \texttt{115200}). Desabilitado automaticamente no modo Wi-Fi UDP. \\
+\midrule
+\textbf{Channels} & \texttt{Auto} ou \texttt{4} & Em \textbf{Auto}, o programa conta automaticamente quantos canais (1 a 8) a placa está enviando no primeiro pacote válido. Você também pode fixar manualmente de 1 a 8. \\
+\midrule
+\textbf{Time (min) / Reps} & \texttt{60} e \texttt{1} & Duração em minutos de cada gravação (\textit{Time}) e quantas repetições consecutivas (\textit{Reps}) serão gravadas automaticamente uma após a outra (\texttt{\_r1}, \texttt{\_r2}...). \\
+\midrule
+\textbf{Rotate (min)} & \texttt{Off} ou \texttt{360} & Divide gravações longas em arquivos menores sem perder nenhuma amostra (\texttt{60}, \texttt{360} ou \texttt{1440} min por parte: \texttt{\_p001}, \texttt{\_p002}...). Recomendado em experimentos de 24 h ou vários dias. \\
+\midrule
+\textbf{Mains} & \texttt{60 Hz (America)} & Frequência da rede elétrica local usada pelo auditor de aliasing e pelo Pre-Flight (\texttt{60 Hz} no Brasil/Américas; \texttt{50 Hz} na Europa). \\
+\midrule
+\textbf{Analysis Name} & \texttt{Soybean\_Control} & Nome da classe ou experimento. Define o prefixo dos arquivos CSV e, no modo LacevApp v4, o nome da subpasta dentro de \texttt{raw/}. Evite acentos e espaços. \\
+\midrule
+\textbf{Channel Names} & \texttt{C1\_Caule, C2\_Folha1...} & Nomes amigáveis dos canais separados por vírgula. Aparecem nas legendas dos gráficos e nos nomes dos arquivos gravados. \\
+\midrule
+\textbf{Save Folder / Save to...} & Pasta escolhida & Clique em \textbf{Save to...} para escolher em qual pasta do computador os dados serão gravados. \\
+\midrule
+\textbf{Formato LacevApp v4} & Marcado / Desmarcado & Quando marcado, grava os CSVs diretamente em \path{raw/<Analysis Name>/} e os metadados em \path{metadata/<Analysis Name>/}, prontos para abrir no \textbf{LacevApp v4} sem mover arquivos manualmente. \\
+\end{longtable}
+
+\subsubsection{Modo Sem Fio: UDP Stream (Wi-Fi)}
+
+Ao mudar o campo \textbf{Source} para \textbf{UDP Stream (Wi-Fi)}, o campo \texttt{Port} se transforma automaticamente em \textbf{UDP Port} (padrão \texttt{5005}) e o campo \texttt{Baudrate} é desabilitado (Figura~\ref{fig:cap_udp}).
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.97\textwidth]{../screenshots/08_cap_settings_udp.png}
+  \caption{Painel \textit{1. Acquisition Settings} alternado para o modo sem fio \textit{UDP Stream (Wi-Fi)} escutando na porta UDP 5005.}
+  \label{fig:cap_udp}
+\end{figure}
+
+O receptor UDP (e também a porta Serial) aceita automaticamente linhas em texto CSV simples (ex.: \texttt{12.4, -3.1, 8.2, 5.0}), linhas com sensores ambientais opcionais (\texttt{12.4, -3.1, T=24.5, RH=62.0}) ou pacotes JSON enviados por ESP32 (ex.: \texttt{\{"c1":12.4, "c2":-3.1, "temp":24.5, "rh":62.0\}}).
+
+% ------------------------------------------------------------------------------
+\subsection{Etapa 2: Testar Eletrodos Antes de Gravar (Pre-Flight Check)}
+
+Antes de iniciar uma gravação longa de várias horas, clique no botão azul \textbf{Pre-Flight (5s)}. O programa lê o sinal da planta por 5 segundos \textbf{sem salvar arquivos no disco} e abre automaticamente a janela de diagnóstico mostrada na Figura~\ref{fig:cap_preflight}.
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.78\textwidth]{../screenshots/04_cap_preflight_dialog.png}
+  \caption{Janela de relatório do \textit{Pre-Flight Check}: mostra o status geral, a taxa \texttt{fs} detectada, o cálculo de aliasing e o diagnóstico individual de cada canal (\texttt{OK}, desvio-padrão, amplitude pico-a-pico, ruído de rede e spikes).}
+  \label{fig:cap_preflight}
+\end{figure}
+
+Observe o que verificar na tabela do \textit{Pre-Flight Check}:
+\begin{itemize}
+  \item \textbf{\texttt{OK} (\textit{Contato estavel}):} eletrodo bem conectado, sinal vivo e ruído sob controle.
+  \item \textbf{\texttt{FLATLINE}:} o sinal está completamente plano (desvio-padrão próximo de zero). Indica eletrodo desconectado, cabo partido ou canal não utilizado.
+  \item \textbf{\texttt{SPIKES}:} excesso de picos abruptos. Indica mau contato mecânico do eletrodo na planta ou interferência de cabo solto.
+  \item \textbf{\texttt{Rede (\%)} alta:} indica que grande parte da energia do canal vem da rede elétrica (50/60 Hz). Verifique o aterramento da gaiola de Faraday ou afaste fontes de alimentação dos cabos da planta.
+\end{itemize}
+
+Se algum canal apresentar problema, ajuste o eletrodo fisicamente na planta e repita o \textbf{Pre-Flight (5s)} até que todos os canais fiquem \texttt{OK}.
+
+% ------------------------------------------------------------------------------
+\subsection{Etapa 3: Iniciar a Captura e Monitorar em Tempo Real}
+
+Com os eletrodos aprovados, clique no botão verde \textbf{Start Capture}. A captura começa imediatamente (Figura~\ref{fig:cap_wave}):
+\begin{itemize}
+  \item Os campos de configuração ficam travados para evitar alterações acidentais durante o experimento.
+  \item O botão vermelho \textbf{Stop Capture} fica ativo (use-o para encerrar antecipadamente; o programa sempre salva no disco tudo o que está na memória antes de fechar os arquivos).
+  \item Os botões \textbf{Mark} e \textbf{Light: ON/OFF} são habilitados para anotação de eventos ao vivo.
+  \item No rodapé (\textbf{3. Status \& Log}), a barra verde e o cronômetro \texttt{Restante: MM:SS} indicam o progresso da repetição atual.
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.97\textwidth]{../screenshots/05_cap_waveform_live.png}
+  \caption{Lacev-App-Cap durante uma gravação ativa em modo \textbf{Waveform}: 4 canais exibidos em tempo real, duas linhas verticais amarelas tracejadas indicando eventos marcados (\texttt{Stimulus\_On} e \texttt{Light\_Off}), barra de progresso ativa e log cronológico no rodapé.}
+  \label{fig:cap_wave}
+\end{figure}
+
+\subsubsection{Os Três Modos do Monitor em Tempo Real (View)}
+
+Durante a captura, você pode alternar livremente o menu \textbf{View} no painel \textbf{2. Real-Time Monitor} sem interromper nem afetar a gravação:
+
+\begin{enumerate}
+  \item \textbf{Waveform (Ondas no Tempo):} mostra o sinal bruto nos últimos \texttt{5}, \texttt{10}, \texttt{30} ou \texttt{60} segundos (\textit{Win (s)}). Use as caixas de seleção ao lado de \textbf{Ch:} para esconder ou exibir canais específicos. As linhas verticais amarelas pontilhadas marcam o instante exato de cada evento registrado.
+  \item \textbf{Live PSD (P2-P5) (Espectro de Potência ao Vivo):} mostra onde a energia elétrica está concentrada em frequência, sobreposta às faixas fisiológicas coloridas do Protocolo LACEV v1.0 (\textbf{P2}, \textbf{P3}, \textbf{P4} e \textbf{P5}), como na Figura~\ref{fig:cap_psd}. É muito útil para enxergar rapidamente picos de interferência ou alterações espectrais imediatas após um estímulo.
+  \item \textbf{Live Synchrony (C1 vs Ch) (Sincronia entre Órgãos):} calcula em tempo real a correlação de Pearson (\texttt{r}, linhas sólidas) e a coerência espectral biológica na faixa 0,008--3,5 Hz (\texttt{Coh}, linhas tracejadas) entre o canal de referência (\texttt{C1}, por exemplo o caule) e cada outro canal (\texttt{C2..Cn}, por exemplo as folhas), conforme a Figura~\ref{fig:cap_sync}.
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.78\textwidth]{../screenshots/06_cap_psd_live.png}
+  \caption{Monitor em modo \textbf{Live PSD (P2-P5)}: espectro de densidade de potência em escala logarítmica com as bandas fisiológicas vegetais P2, P3, P4 e P5 destacadas ao fundo.}
+  \label{fig:cap_psd}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \screenimg[0.78\textwidth]{../screenshots/07_cap_synchrony_live.png}
+  \caption{Monitor em modo \textbf{Live Synchrony (C1 vs Ch)}: acompanhamento contínuo da correlação de Pearson (linhas sólidas) e da coerência espectral biológica (linhas tracejadas) entre o caule (\texttt{C1\_Caule}) e as três folhas.}
+  \label{fig:cap_sync}
+\end{figure}
+
+% ------------------------------------------------------------------------------
+\subsection{Etapa 4: Marcar Eventos Experimentais e Fotoperíodo}
+
+Durante uma gravação, sempre que ocorrer uma intervenção experimental:
+\begin{enumerate}
+  \item Escolha um rótulo na lista \textbf{Event} (\texttt{Baseline\_Start}, \texttt{Baseline\_End}, \texttt{Stimulus\_On}, \texttt{Stimulus\_Off}, \texttt{Watering}, \texttt{Light\_On}, \texttt{Light\_Off} ou \texttt{Artifact}) ou digite um texto livre diretamente na caixa.
+  \item Clique em \textbf{Mark}. O programa registra imediatamente o horário exato (Unix epoch, UTC ISO e segundos decorridos) em \texttt{<run>\_events.csv}, imprime no log e desenha uma linha vertical amarela no gráfico \textit{Waveform}.
+  \item Para trocas de luz (fotoperíodo), use o botão rápido \textbf{Light: ON / Light: OFF}: cada clique alterna o estado, grava um evento \texttt{Light\_On}/\texttt{Light\_Off} e registra o estado luminoso (\texttt{1.0} ou \texttt{0.0}) na planilha ambiental \texttt{<run>\_env.csv}.
+\end{enumerate}
+
+% ==============================================================================
+\clearpage
+\section{Arquivos Gerados e Integração Direta com o LacevApp v4}
+
+O Lacev-App-Cap salva os dados continuamente no disco a cada poucos segundos (com \textit{flush} e \textit{fsync}), protegendo o experimento contra quedas de energia. A organização final depende da caixa \textbf{Formato LacevApp v4 (raw/<Analysis>/)}.
+
+\subsection{Modo Integrado ao LacevApp v4 (Recomendado)}
+
+Quando a caixa \textbf{Formato LacevApp v4} está marcada, todos os arquivos já são organizados automaticamente no padrão lido pelo LacevApp v4:
+
+\begin{codebox}
+Pasta\_do\_Experimento/\\
+\hspace*{1.0em}+-- raw/\\
+\hspace*{3.0em}+-- Soybean\_Control/~~~~~~~~~~~~~~~~~~(Pasta da classe = Analysis Name)\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_C1\_Caule\_p001\_<DATA\_HORA>.csv\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_C2\_Folha1\_p001\_<DATA\_HORA>.csv\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_C3\_Folha2\_p001\_<DATA\_HORA>.csv\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_C4\_Folha3\_p001\_<DATA\_HORA>.csv\\
+\hspace*{1.0em}+-- metadata/\\
+\hspace*{3.0em}+-- Soybean\_Control/\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_metadata.json~~(fs exato, jitter, aliasing, canais)\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_events.csv~~~~~(Eventos marcados ao vivo)\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_env.csv~~~~~~~~(Temperatura, UR, luz/PAR)\\
+\hspace*{5.0em}+-- Soybean\_Control\_r1\_gaps.csv~~~~~~~(Criado se houver lacunas/quedas)
+\end{codebox}
+
+\begin{tipbox}[DO LACEV-APP-CAP DIRETO PARA O LACEVAPP V4]
+Com o modo \textbf{Formato LacevApp v4} marcado:
+\begin{enumerate}
+  \item Grave todas as plantas de cada tratamento dentro da \textbf{mesma Save Folder}, mudando apenas o campo \textbf{Analysis Name} para o nome de cada classe (por exemplo, \texttt{Control} e \texttt{Drought}).
+  \item Depois, abra o \textbf{LacevApp v4}, clique em \textbf{Open Folder} e aponte para essa \texttt{Save Folder}.
+  \item O LacevApp v4 lerá automaticamente a taxa \texttt{detected\_fs\_hz} do arquivo \texttt{*\_metadata.json}, reconhecerá os canais (\texttt{C1}, \texttt{C2}...) no modo \textit{Multi-Channel} e importará seus eventos de \texttt{*\_events.csv} no relatório estatístico!
+\end{enumerate}
+\end{tipbox}
+
+\subsection{Modo Padrão (Checkbox Desmarcado)}
+
+Se a caixa \textbf{Formato LacevApp v4} estiver desmarcada, o programa cria uma pasta por repetição (\texttt{<Analysis Name>\_r1/}) com uma subpasta para cada canal (\texttt{C1/}, \texttt{C2/}, ...) e salva o \texttt{*\_metadata.json}, \texttt{*\_events.csv}, \texttt{*\_env.csv} e \texttt{*\_gaps.csv} diretamente dentro da pasta da repetição.
+
+\subsection{Conteúdo de Cada Arquivo de Saída}
+
+\begin{itemize}
+  \item \textbf{CSVs de sinal (\texttt{timestamp,value}):} duas colunas com o horário Unix em segundos (6 casas decimais) e a leitura numérica do canal.
+  \item \textbf{\texttt{*\_metadata.json}:} resumo técnico completo da sessão (horário inicial/final UTC, frequência mediana detectada \texttt{detected\_fs\_hz}, jitter em ms, frequência de aliasing calculada, total de pacotes válidos/inválidos, número de gaps e partes rotacionadas).
+  \item \textbf{\texttt{*\_events.csv}:} lista cronológica de todos os eventos marcados com \textbf{Mark} ou \textbf{Light: ON/OFF}.
+  \item \textbf{\texttt{*\_env.csv}:} registro de variáveis ambientais (\texttt{temp\_c}, \texttt{rh\_pct}, \texttt{light\_state}, \texttt{par}) sempre que o sensor enviar esses campos ou o usuário alternar a luz.
+  \item \textbf{\texttt{*\_gaps.csv}:} criado automaticamente se ocorrer qualquer queda ou reconexão de cabo/Wi-Fi durante gravações longas, indicando início, fim e duração exata da lacuna.
+\end{itemize}
+
+% ==============================================================================
+\section{Resolução de Problemas Comuns (Perguntas Frequentes)}
+
+\begin{longtable}{@{}p{5.5cm} p{10.3cm}@{}}
+\caption{Problemas frequentes na captura e soluções rápidas.}\label{tab:cap_faq}\\
+\toprule
+\textbf{Sintoma ou Mensagem} & \textbf{Causa e Solução} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Sintoma ou Mensagem} & \textbf{Causa e Solução} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+A porta \texttt{COMx} do ESP32 não aparece na lista \textbf{Port} & 1) Confira se o cabo USB é um \textbf{cabo de dados} (muitos cabos de carregador só passam energia). 2) Clique em \textbf{Refresh}. 3) No Windows, clique no botão \textbf{Driver ESP32} ou execute o instalador novamente mantendo CP210x e CH340 marcados. \\
+\midrule
+Erro de permissão na porta \texttt{/dev/ttyUSB0} no Linux & Adicione seu usuário ao grupo \texttt{dialout} com \texttt{sudo usermod -aG dialout \$USER}, faça logout e entre novamente no sistema. \\
+\midrule
+\texttt{Sensor Hz} não sai de \textit{``aguardando sinal...''} & Verifique se o \textbf{Baudrate} selecionado (ex.: \texttt{115200}) coincide com o programado no ESP32 e feche outros programas que possam estar usando a mesma porta (como Arduino IDE / Serial Monitor). \\
+\midrule
+Canal aparece como \texttt{FLAT} ou \texttt{FLATLINE} no Pre-Flight & O eletrodo está desconectado, sem contato com o tecido vegetal ou o canal não possui sensor ligado. Revise o cabo e o contato físico e rode o \textbf{Pre-Flight (5s)} novamente. \\
+\midrule
+Alerta vermelho de \texttt{Aliasing} no topo da janela & A taxa de amostragem do sensor faz a frequência da rede elétrica (50/60 Hz) rebater dentro da faixa biológica vegetal (P1--P5). Aumente ou ajuste a taxa de envio do firmware do sensor para manter o aliasing acima de 5,5 Hz e melhore a blindagem/aterramento. \\
+\midrule
+Modo \textbf{UDP Stream (Wi-Fi)} não recebe pacotes & Verifique se o computador e o ESP32 estão na mesma rede Wi-Fi, se o número da \textbf{UDP Port} (ex.: \texttt{5005}) é idêntico nos dois lados e se o Firewall do Windows permite conexões UDP nessa porta. \\
+\midrule
+Quero testar o programa antes de ter a placa física & Mantenha \textbf{Source: Serial (USB)} e selecione \textbf{Port: SIMULATE}. Todos os recursos (Pre-Flight, Waveform, PSD, Sincronia, eventos e gravação de CSVs) funcionam integralmente em modo simulado. \\
+\end{longtable}
+
+\vspace{0.5cm}
+\begin{tcolorbox}[
+  colback=CodeBg, colframe=LacevSlate,
+  boxrule=0.6pt, arc=3pt, left=12pt, right=12pt, top=8pt, bottom=8pt
+]
+\small\textbf{Suporte e Código-Fonte:} para baixar novas versões, consultar o código ou relatar problemas do Lacev-App-Cap, visite \url{https://github.com/destritux/Lacev-App-Cap}. Projeto acadêmico desenvolvido no Laboratório de Cognição e Eletrofisiologia Vegetal (LACEV / PPGFV / UFPel).
+\end{tcolorbox}
+
+\end{document}

@@ -1,6 +1,17 @@
-# Lacev-App-Cap - Plant Electrome Capture
+# Lacev-App-Cap - Plant Electrome Capture (v2.2)
 
 Aplicativo de aquisicao bioeletrica em tempo real desenvolvido no Laboratorio de Cognicao e Eletrofisiologia Vegetal (LACEV / PPGFV / UFPel) para captura serial multicanal (ESP32, Arduino e placas de aquisicao diferenciais/capacitivas) com auditoria automatica de taxa de amostragem e qualidade de sinal.
+
+---
+
+## Manual do Usuario / User Manual (PDF)
+
+Guias ilustrados passo a passo para usuarios sem experiencia previa em programacao (incluindo instalacao com drivers ESP32, Pre-Flight Check, modos USB Serial e Wi-Fi UDP, monitoramento ao vivo de Waveform, PSD P2-P5 e Sincronia C1-Ck, marcacao de eventos e integracao direta com o LacevApp v4):
+
+* **Portugues (PDF):** [docs/LacevAppCap_Manual_PT.pdf](docs/LacevAppCap_Manual_PT.pdf)
+* **English (PDF):** [docs/LacevAppCap_Manual_EN.pdf](docs/LacevAppCap_Manual_EN.pdf)
+
+Os arquivos-fonte LaTeX e as capturas de tela encontram-se em `docs/src/` e `docs/screenshots/`.
 
 ---
 
