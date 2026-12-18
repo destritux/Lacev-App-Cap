@@ -130,15 +130,48 @@ def sanitize_filename(name: str, fallback: str = "measurement") -> str:
     return cleaned if cleaned else fallback
 
 
+def _is_sensor_port(port_info) -> bool:
+    """Returns True only for real connected USB/Bluetooth/sensor serial ports (excludes phantom ttyS* ports)."""
+    dev = (getattr(port_info, "device", "") or "").strip()
+    if not dev:
+        return False
+
+    vid = getattr(port_info, "vid", None)
+    pid = getattr(port_info, "pid", None)
+    hwid = (getattr(port_info, "hwid", "") or "").strip()
+    desc = (getattr(port_info, "description", "") or "").strip()
+
+    # Any USB-serial device with valid USB VID/PID (CH340, CP210x, FTDI, ESP32, Arduino, etc.)
+    if vid is not None or pid is not None:
+        return True
+
+    if os.name == "nt":
+        # On Windows, keep active COM ports that expose hardware metadata (ignore empty/n/a stubs)
+        return bool(hwid and hwid.lower() != "n/a")
+
+    # On Linux/macOS, exclude virtual/platform serial ports (ttyS0..ttyS31, ttyAMA*) without USB hardware
+    base = os.path.basename(dev)
+    if base.startswith(("ttyUSB", "ttyACM", "rfcomm", "cu.usb", "cu.SLAB", "cu.wchusb")):
+        return True
+
+    if hwid and hwid.lower() != "n/a" and ("USB" in hwid.upper() or "USB" in desc.upper()):
+        return True
+
+    return False
+
+
 def list_serial_ports() -> list[str]:
+    """Lists only connected sensor serial ports (prioritized first), followed by SIMULATE."""
     ports: list[str] = []
     if serial is not None:
         try:
-            ports = [p.device for p in list_ports.comports()]
+            detected = [p for p in list_ports.comports() if _is_sensor_port(p)]
+            detected.sort(key=lambda p: (0 if p.vid is not None else 1, p.device))
+            ports = [p.device for p in detected]
         except Exception:
             ports = []
     if "SIMULATE" not in ports:
-        ports.insert(0, "SIMULATE")
+        ports.append("SIMULATE")
     return ports
 
 
@@ -209,6 +242,7 @@ def delete_user_preset(name: str) -> bool:
 # ----------------------------- PACKET PARSER (SIGNAL + ENV) -----------------------------
 
 FLOAT_RE = re.compile(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
+UINT_RE = re.compile(r"^\d+$")
 KV_ENV_RE = re.compile(
     r"\b(temp|temp_c|t|rh|hum|humidity|light|led|l|par)\s*[:=]\s*([-+]?(?:\d*\.\d+|\d+))",
     re.IGNORECASE,
@@ -228,7 +262,87 @@ ENV_KEY_MAP = {
 }
 
 
-def parse_telemetry_line(text: str, expected_channels: Optional[int] = None) -> tuple[list[float], int, dict[str, float]]:
+def detect_timestamp_column(packet_tokens: list[list[str]]) -> Optional[int]:
+    """
+    Detects whether the trailing (-1) or leading (0) numeric column is a hardware
+    monotonic timestamp (e.g., ESP32/Arduino micros()/millis()/Unix epoch) or packet
+    counter rather than a bioelectrical signal channel.
+    """
+    valid_rows = [row for row in packet_tokens if len(row) >= 2]
+    if not valid_rows:
+        return None
+
+    col_count = len(valid_rows[0])
+    same_len_rows = [row for row in valid_rows if len(row) == col_count]
+    if not same_len_rows:
+        return None
+
+    for idx in (-1, 0):
+        col_toks = [row[idx] for row in same_len_rows]
+        if not all(UINT_RE.match(t) for t in col_toks):
+            continue
+
+        other_toks = [
+            tok
+            for row in same_len_rows
+            for j, tok in enumerate(row)
+            if (j if idx == 0 else j - len(row)) != idx
+        ]
+        if not other_toks:
+            continue
+
+        try:
+            ints = [int(t) for t in col_toks]
+            other_abs_max = max(abs(float(t)) for t in other_toks)
+        except Exception:
+            continue
+
+        others_have_decimal = any("." in t for t in other_toks)
+
+        if len(ints) >= 2:
+            diffs = [ints[i] - ints[i - 1] for i in range(1, len(ints))]
+            if not all(d > 0 for d in diffs):
+                continue
+            min_d = min(diffs)
+            max_d = max(diffs)
+            uniform_step = max_d <= max(2, int(2.5 * min_d))
+            if not uniform_step:
+                continue
+
+            is_large_clock = ints[0] >= 100_000 and ints[0] > 100.0 * max(1.0, other_abs_max)
+            is_micros_step = min_d >= 500 and others_have_decimal
+            is_clock_with_floats = others_have_decimal and min_d >= 1
+            if is_large_clock or is_micros_step or is_clock_with_floats:
+                return idx
+        else:
+            # Single-packet fallback for obvious large integer timestamps (e.g., micros/epoch >= 1e6)
+            if len(col_toks[0]) >= 7 and ints[0] > 1000.0 * max(1.0, other_abs_max):
+                return idx
+
+    return None
+
+
+def extract_numeric_tokens_and_env(line: str) -> tuple[list[str], dict[str, float]]:
+    """Extracts environmental key=value tags and remaining numeric tokens from a non-JSON line."""
+    env_data: dict[str, float] = {}
+    clean_for_sig = line
+    for m in KV_ENV_RE.finditer(line):
+        key_std = ENV_KEY_MAP.get(m.group(1).lower())
+        if key_std:
+            try:
+                env_data[key_std] = float(m.group(2))
+            except Exception:
+                pass
+    if env_data:
+        clean_for_sig = KV_ENV_RE.sub("", line)
+    return FLOAT_RE.findall(clean_for_sig), env_data
+
+
+def parse_telemetry_line(
+    text: str,
+    expected_channels: Optional[int] = None,
+    drop_col: Optional[int] = None,
+) -> tuple[list[float], int, dict[str, float]]:
     """
     Parses an incoming sensor line (CSV, whitespace, key=value, or JSON) into:
       - vals: list of float channel readings (padded with NaN if expected_channels given)
@@ -287,18 +401,18 @@ def parse_telemetry_line(text: str, expected_channels: Optional[int] = None) -> 
             pass
 
     # 2. Extract optional tagged environmental fields (e.g., "12.4, -3.1, T=24.5, RH=60.2")
-    clean_for_sig = stripped
-    for m in KV_ENV_RE.finditer(stripped):
-        key_std = ENV_KEY_MAP.get(m.group(1).lower())
-        if key_std:
-            try:
-                env_data[key_std] = float(m.group(2))
-            except Exception:
-                pass
-    if env_data:
-        clean_for_sig = KV_ENV_RE.sub("", stripped)
-
-    nums = FLOAT_RE.findall(clean_for_sig)
+    nums, env_data = extract_numeric_tokens_and_env(stripped)
+    if drop_col is not None and len(nums) >= 2:
+        if drop_col == -1:
+            nums = nums[:-1]
+        elif drop_col == 0:
+            nums = nums[1:]
+    elif drop_col is None and expected_channels is None and len(nums) >= 2:
+        auto_drop = detect_timestamp_column([nums])
+        if auto_drop == -1:
+            nums = nums[:-1]
+        elif auto_drop == 0:
+            nums = nums[1:]
     n_det = len(nums)
     if expected_channels is not None:
         vals = []
@@ -637,6 +751,10 @@ class StreamReader(threading.Thread):
         self._simulate = (
             self.source_mode == "Serial (USB)" and self.port_or_udp.upper() in ("SIM", "SIMULATE")
         )
+        self._ts_col_decided = False
+        self._ts_col_index: Optional[int] = None
+        self._warmup_packets: list[tuple[float, float, str, list[str], dict[str, float]]] = []
+        self._warmup_start_mono: Optional[float] = None
 
     def _set_status(self, msg: str) -> None:
         if self.status_cb:
@@ -700,7 +818,13 @@ class StreamReader(threading.Thread):
             return True
         except Exception as e:
             logger.warning("Serial connection failure: %s", e)
-            self._set_status(f"Erro serial: {e}")
+            err_txt = str(e)
+            if os.name != "nt" and ("Permission denied" in err_txt or "Errno 13" in err_txt):
+                self._set_status(
+                    f"Permissao negada em {self.port_or_udp} (adicione usuario ao grupo dialout / regra udev)"
+                )
+            else:
+                self._set_status(f"Erro serial: {e}")
             return False
 
     def _close_io(self) -> None:
@@ -751,6 +875,56 @@ class StreamReader(threading.Thread):
             idx += 1
         self._set_status("Simulacao encerrada")
 
+    def _emit_from_line(self, text: str, ts: float, mono_t: float) -> None:
+        vals, n_det, env_data = parse_telemetry_line(text, self.resolved_channels, drop_col=self._ts_col_index)
+        if n_det == 0 and not env_data:
+            return
+        if n_det > 0:
+            self._emit_sample(ts, mono_t, vals, n_det, env_data)
+        elif env_data and self.env_cb:
+            self.env_cb(ts, env_data)
+
+    def _flush_warmup_packets(self) -> None:
+        if not self._warmup_packets:
+            return
+        token_rows = [pkt[3] for pkt in self._warmup_packets]
+        self._ts_col_index = detect_timestamp_column(token_rows)
+        self._ts_col_decided = True
+        if self._ts_col_index is not None:
+            pos_txt = "ultima" if self._ts_col_index == -1 else "primeira"
+            n_sig = max(1, len(token_rows[0]) - 1)
+            logger.info("Hardware timestamp detected in %s column; using %d signal channels.", pos_txt, n_sig)
+            self._set_status(
+                f"Timestamp de hardware detectado ({pos_txt} coluna ignorada) | {n_sig} canais ativos"
+            )
+        buffered = self._warmup_packets
+        self._warmup_packets = []
+        for b_ts, b_mono, b_text, _b_toks, _b_env in buffered:
+            self._emit_from_line(b_text, b_ts, b_mono)
+
+    def _handle_incoming_line(self, text: str, ts: float, mono_t: float) -> None:
+        if text.startswith("{"):
+            self._ts_col_decided = True
+            self._emit_from_line(text, ts, mono_t)
+            return
+
+        if not self._ts_col_decided:
+            toks, env_data = extract_numeric_tokens_and_env(text)
+            if not toks:
+                if env_data and self.env_cb:
+                    self.env_cb(ts, env_data)
+                return
+            if self._warmup_start_mono is None:
+                self._warmup_start_mono = mono_t
+            self._warmup_packets.append((ts, mono_t, text, toks, env_data))
+            if len(self._warmup_packets) >= 4 or (
+                len(self._warmup_packets) >= 2 and (mono_t - self._warmup_start_mono) >= 0.6
+            ):
+                self._flush_warmup_packets()
+            return
+
+        self._emit_from_line(text, ts, mono_t)
+
     def _run_udp(self) -> None:
         try:
             udp_port = int(self.port_or_udp)
@@ -774,16 +948,11 @@ class StreamReader(threading.Thread):
                     line = raw_line.strip()
                     if not line:
                         continue
-                    vals, n_det, env_data = parse_telemetry_line(line, self.resolved_channels)
-                    if n_det == 0 and not env_data:
-                        continue
-                    mono_t = time.perf_counter()
-                    ts = time.time()
-                    if n_det > 0:
-                        self._emit_sample(ts, mono_t, vals, n_det, env_data)
-                    elif env_data and self.env_cb:
-                        self.env_cb(ts, env_data)
+                    self._handle_incoming_line(line, time.time(), time.perf_counter())
             except socket.timeout:
+                if not self._ts_col_decided and self._warmup_packets and self._warmup_start_mono is not None:
+                    if (time.perf_counter() - self._warmup_start_mono) >= 0.8:
+                        self._flush_warmup_packets()
                 continue
             except Exception as e:
                 if self.stop_event.is_set():
@@ -816,19 +985,14 @@ class StreamReader(threading.Thread):
             try:
                 line = self._ser.readline()
                 if not line:
+                    if not self._ts_col_decided and self._warmup_packets and self._warmup_start_mono is not None:
+                        if (time.perf_counter() - self._warmup_start_mono) >= 0.8:
+                            self._flush_warmup_packets()
                     continue
                 text = line.decode(errors="replace").strip()
                 if not text:
                     continue
-                vals, n_det, env_data = parse_telemetry_line(text, self.resolved_channels)
-                if n_det == 0 and not env_data:
-                    continue
-                mono_t = time.perf_counter()
-                ts = time.time()
-                if n_det > 0:
-                    self._emit_sample(ts, mono_t, vals, n_det, env_data)
-                elif env_data and self.env_cb:
-                    self.env_cb(ts, env_data)
+                self._handle_incoming_line(text, time.time(), time.perf_counter())
             except Exception as e:
                 if self.stop_event.is_set():
                     break

@@ -10,6 +10,9 @@ for asset in ('lacev-App.png', 'lacev-App.ico'):
     if Path(asset).exists():
         datas.append((asset, '.'))
 
+if Path('installer/setup_linux_serial.sh').exists():
+    datas.append(('installer/setup_linux_serial.sh', 'installer'))
+
 for pkg in ('PIL', 'serial'):
     tmp_ret = collect_all(pkg)
     datas += tmp_ret[0]

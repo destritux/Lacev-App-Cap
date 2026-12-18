@@ -16,13 +16,17 @@ Integrates:
 from __future__ import annotations
 
 import csv
+import getpass
 import json
 import logging
 import math
 import os
 import platform
 import queue
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -217,6 +221,7 @@ class LACEVAppCapUI:
 
         # Scheduled timer handles
         self._port_refresh_job = None
+        self._known_sensor_ports: set[str] = set()
         self._plot_job = None
         self._metrics_job = None
         self._queue_job = None
@@ -476,7 +481,8 @@ class LACEVAppCapUI:
         self.port_cb = ttk.Combobox(self.port_box, textvariable=self.port_var, width=13, style="Modern.TCombobox")
         self.udp_entry = ttk.Entry(self.port_box, textvariable=self.udp_port_var, width=10, style="Modern.TEntry")
         self.btn_refresh = ttk.Button(self.port_box, text="Refresh", command=self._refresh_ports_once, style="Small.TButton")
-        self.btn_drivers = ttk.Button(self.port_box, text="Driver ESP32", command=self._install_esp32_drivers, style="Small.TButton")
+        drv_btn_text = "Driver ESP32" if platform.system() == "Windows" else "Permissao USB"
+        self.btn_drivers = ttk.Button(self.port_box, text=drv_btn_text, command=self._install_esp32_drivers, style="Small.TButton")
 
         # Row 1: Baudrate, Channels (Auto / 1-8), Mains, Time/Reps/Rotate
         ttk.Label(cfg, text="Baudrate:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=3)
@@ -1059,9 +1065,17 @@ class LACEVAppCapUI:
 
     def _refresh_ports_once(self) -> None:
         ports = ce.list_serial_ports()
+        real_ports = [p for p in ports if p != "SIMULATE"]
+        new_real = [p for p in real_ports if p not in self._known_sensor_ports]
+        self._known_sensor_ports = set(real_ports)
+
         self.port_cb["values"] = ports
-        if ports and (not self.port_cb.get() or self.port_cb.get() not in ports):
+        current = self.port_cb.get().strip()
+        if ports and (not current or current not in ports):
             self.port_cb.set(ports[0])
+        elif new_real and current == "SIMULATE":
+            self.port_cb.set(new_real[0])
+            self._log(f"Sensor serial detectado e selecionado: {new_real[0]}")
 
     def _schedule_port_refresh(self) -> None:
         if self._port_refresh_job is not None:
@@ -1078,15 +1092,99 @@ class LACEVAppCapUI:
         if d:
             self.dir_var.set(d)
 
+    def _setup_linux_serial_permissions(self, target_port: str | None = None, ask_confirm: bool = True) -> bool:
+        """Runs 1-click graphical Linux USB-serial permission setup via PolicyKit (pkexec)."""
+        port_label = target_port or "USB-Serial"
+        if ask_confirm:
+            ok_go = messagebox.askyesno(
+                "Liberar Permissao do Sensor USB",
+                f"Para acessar o sensor ({port_label}) no Linux, e necessario liberar a permissao de porta serial "
+                "(configuracao feita apenas uma vez).\n\n"
+                "Deseja liberar automaticamente agora?\n"
+                "O sistema abrira a janela padrao pedindo sua senha de login.",
+                parent=self.root,
+            )
+            if not ok_go:
+                return False
+
+        pkexec_bin = shutil.which("pkexec")
+        if not pkexec_bin:
+            messagebox.showerror(
+                "Autenticacao Grafica Indisponivel",
+                "O utilitario 'pkexec' nao foi encontrado neste sistema.\n\n"
+                "Execute no terminal:\n"
+                "  sudo usermod -aG dialout $USER",
+                parent=self.root,
+            )
+            return False
+
+        candidates = [
+            Path(resource_path("installer/setup_linux_serial.sh")),
+            Path(__file__).resolve().parent / "installer" / "setup_linux_serial.sh",
+        ]
+        script_src = next((p for p in candidates if p.is_file()), None)
+        if script_src is None:
+            messagebox.showerror(
+                "Script Nao Encontrado",
+                "Nao foi possivel localizar installer/setup_linux_serial.sh.",
+                parent=self.root,
+            )
+            return False
+
+        current_user = getpass.getuser()
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", prefix="lacev_serial_setup_", suffix=".sh", dir="/tmp", delete=False
+            ) as tf:
+                tf.write(script_src.read_bytes())
+                tmp_path = tf.name
+            os.chmod(tmp_path, 0o755)
+
+            res = subprocess.run(
+                [pkexec_bin, "/bin/bash", tmp_path, current_user],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            messagebox.showerror("Tempo Esgotado", "A autenticacao expirou antes de ser concluida.", parent=self.root)
+            return False
+        except Exception as e:
+            messagebox.showerror("Erro ao Liberar Permissao", f"Falha ao executar pkexec: {e}", parent=self.root)
+            return False
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+        if res.returncode == 0:
+            self._log("Permissoes USB-Serial configuradas automaticamente com sucesso.")
+            self._refresh_ports_once()
+            return True
+        if res.returncode in (126, 127):
+            self._log("Configuracao automatica de permissao USB cancelada pelo usuario.")
+            return False
+
+        err_msg = (res.stderr or res.stdout or f"Codigo de saida {res.returncode}").strip()
+        messagebox.showerror(
+            "Falha ao Configurar Permissao USB",
+            f"Nao foi possivel aplicar a regra de permissao automaticamente:\n\n{err_msg}",
+            parent=self.root,
+        )
+        return False
+
     def _install_esp32_drivers(self) -> None:
         if platform.system() != "Windows":
-            messagebox.showinfo(
-                "Drivers ESP32 (Linux)",
-                "No Linux, os drivers USB-Serial (CP210x e CH340/CH341) ja vem integrados ao kernel.\n\n"
-                "Se a porta /dev/ttyUSB0 ou /dev/ttyACM0 nao aparecer ou der erro de permissao, execute no terminal:\n"
-                "  sudo usermod -aG dialout $USER\n"
-                "e faca logout/login novamente."
-            )
+            if self._setup_linux_serial_permissions(ask_confirm=True):
+                messagebox.showinfo(
+                    "Permissao USB Liberada",
+                    "As permissoes de porta serial USB foram configuradas com sucesso.\n"
+                    "O sensor ja esta pronto para uso imediato.",
+                    parent=self.root,
+                )
             return
         app_root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
         candidates = [
@@ -1199,6 +1297,15 @@ class LACEVAppCapUI:
             if not port_or_udp:
                 messagebox.showerror("Input Invalido", "Selecione uma porta serial ou SIMULATE.")
                 return None
+            if (
+                os.name != "nt"
+                and port_or_udp.upper() not in ("SIM", "SIMULATE")
+                and os.path.exists(port_or_udp)
+                and not os.access(port_or_udp, os.R_OK | os.W_OK)
+            ):
+                ok_perm = self._setup_linux_serial_permissions(target_port=port_or_udp, ask_confirm=True)
+                if not ok_perm or not os.access(port_or_udp, os.R_OK | os.W_OK):
+                    return None
             try:
                 baud = int(self.baud_var.get())
                 if baud <= 0:
